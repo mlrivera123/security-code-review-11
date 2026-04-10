@@ -35,8 +35,12 @@ export const validateAzureIdentity = async ({
     resource = resource.slice(0, -1);
   }
 
+  // SECURITY: pin to asymmetric algorithms. Azure AD signs with RS256; without an
+  // explicit allow-list, an attacker knowing the JWKS public key could forge HS256
+  // tokens using the public key as the shared secret.
   return crypto.jwt().verify(azureJwt, publicKey, {
     audience: resource,
-    issuer: `https://sts.windows.net/${tenantId}/`
+    issuer: `https://sts.windows.net/${tenantId}/`,
+    algorithms: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"]
   }) as TAzureAuthJwtPayload;
 };

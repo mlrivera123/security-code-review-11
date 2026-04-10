@@ -179,7 +179,12 @@ export const registerSecretSharingRouter = async (server: FastifyZodProvider) =>
     method: "POST",
     url: "/public",
     config: {
-      rateLimit: writeLimit
+      // SECURITY: this endpoint is fully unauthenticated; on self-hosted deployments
+      // previously there was *no* global rate limiting (the global limiter only ran in
+      // cloud mode — see M-4) so a single IP could flood the DB with anonymous shared
+      // secrets. Use the tight per-IP per-minute limit that the authenticated
+      // `createSharedSecret` route already uses instead of the relaxed `writeLimit`.
+      rateLimit: publicSecretShareCreationLimit
     },
     schema: {
       hide: true,

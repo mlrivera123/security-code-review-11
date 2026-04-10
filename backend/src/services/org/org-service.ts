@@ -727,7 +727,10 @@ export const orgServiceFactory = ({
     const cfg = getConfig();
     const authToken = authorizationHeader.replace("Bearer ", "");
 
-    const decodedToken = crypto.jwt().verify(authToken, cfg.AUTH_SECRET) as AuthModeJwtTokenPayload;
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(authToken, cfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as AuthModeJwtTokenPayload;
     if (!decodedToken.authMethod) throw new UnauthorizedError({ name: "Auth method not found on existing token" });
 
     const response = await orgDAL.transaction(async (tx) => {

@@ -162,7 +162,16 @@ export type TGetInvalidatingCacheStatus = {
 export interface TGetEnvOverrides {
   [key: string]: {
     name: string;
-    fields: { key: string; value: string; hasEnvEntry: boolean; description?: string }[];
+    fields: {
+      key: string;
+      // `value` is always an empty string from the API — the backend never returns the
+      // plaintext override value. Use `hasOverrideValue` to show whether an override is
+      // set, and re-enter a value to update it.
+      value: string;
+      hasOverrideValue: boolean;
+      hasEnvEntry: boolean;
+      description?: string;
+    }[];
   };
 }
 

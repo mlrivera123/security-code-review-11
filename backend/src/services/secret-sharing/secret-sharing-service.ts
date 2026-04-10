@@ -404,6 +404,15 @@ export const secretSharingServiceFactory = ({
   }: TSetSecretRequestValueDTO) => {
     const appCfg = getConfig();
 
+    // SECURITY: Callers of this function must be authenticated. The route-level
+    // `verifyAuth` guarantees this, but we defensively re-check the actor here to prevent
+    // accidental regressions that might reintroduce an anonymous write path — which was
+    // historically exploited for permanent denial of service of secret requests by racing
+    // a garbage submission ahead of the legitimate respondent.
+    if (!actorId) {
+      throw new UnauthorizedError({ message: "Authentication required to fulfil a secret request" });
+    }
+
     const secretRequest = await secretSharingDAL.getSecretRequestById(id);
 
     if (!secretRequest) {
@@ -418,7 +427,9 @@ export const secretSharingServiceFactory = ({
       }
 
       if (!actorOrgId) {
-        throw new UnauthorizedError();
+        throw new UnauthorizedError({
+          message: "This secret request is scoped to an organization; select that organization before fulfilling it."
+        });
       }
 
       const { permission } = await permissionService.getOrgPermission({
@@ -430,14 +441,18 @@ export const secretSharingServiceFactory = ({
         actorOrgId
       });
       if (!permission) throw new ForbiddenRequestError({ name: "User is not a part of the specified organization" });
+    }
 
+    if (actor === ActorType.USER) {
       const user = await userDAL.findById(actorId);
-
-      if (!user) {
-        throw new NotFoundError({ message: `User with ID '${actorId}' not found` });
+      if (user) {
+        respondentUsername = user.username;
       }
-
-      respondentUsername = user.username;
+    } else if (actor === ActorType.IDENTITY) {
+      const identityRecord = await identityDAL.findById(actorId);
+      if (identityRecord) {
+        respondentUsername = `${identityRecord.name} (Machine Identity)`;
+      }
     }
 
     if (secretRequest.encryptedSecret) {

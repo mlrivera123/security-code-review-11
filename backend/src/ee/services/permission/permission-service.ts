@@ -227,6 +227,21 @@ export const permissionServiceFactory = ({
   //   return minTtl;
   // };
 
+  // SECURITY NOTE on `scope: OrganizationActionScope`:
+  //
+  // Infisical supports nested organizations (parent org → sub-orgs). Every call to
+  // getOrgPermission must choose one of:
+  //   - ParentOrganization: only members of the top-level org may perform this action
+  //   - ChildOrganization: only members of a sub-org may perform this action
+  //   - Any: either is allowed
+  //
+  // Using `Any` is the most permissive option and should be reserved for endpoints
+  // that genuinely make sense in both contexts (e.g. reading one's own membership,
+  // rotating one's own API key). Any endpoint that mutates org-wide configuration,
+  // adds/removes admins, or touches the billing/licensing boundary should use
+  // `ParentOrganization` to prevent a sub-org admin from escalating. See `org-service`
+  // callers for a few legitimate `Any` examples (shared-secret listing, etc.) — when
+  // adding a new call site, prefer the strictest scope that does not break the feature.
   const getOrgPermission: TPermissionServiceFactory["getOrgPermission"] = async ({
     actor,
     actorId,

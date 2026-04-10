@@ -18,6 +18,7 @@ import { throwOnPlanSeatLimitReached } from "@app/ee/services/license/license-fn
 import { getConfig } from "@app/lib/config/env";
 import { crypto } from "@app/lib/crypto";
 import { BadRequestError, ForbiddenRequestError, NotFoundError } from "@app/lib/errors";
+import { logger } from "@app/lib/logger";
 import { AuthTokenType } from "@app/services/auth/auth-type";
 import { TAuthTokenServiceFactory } from "@app/services/auth-token/auth-token-service";
 import { TokenType } from "@app/services/auth-token/auth-token-types";
@@ -52,7 +53,7 @@ import { SamlProviders, TSamlConfigServiceFactory } from "./saml-config-types";
 const GROUP_SYNC_SUPPORTED_PROVIDERS = [SamlProviders.GOOGLE_SAML] as SamlProviders[];
 
 type TSamlConfigServiceFactoryDep = {
-  samlConfigDAL: Pick<TSamlConfigDALFactory, "create" | "findOne" | "update" | "findById">;
+  samlConfigDAL: Pick<TSamlConfigDALFactory, "create" | "findOne" | "update" | "findById" | "find">;
   userDAL: Pick<
     TUserDALFactory,
     | "create"
@@ -312,6 +313,38 @@ export const samlConfigServiceFactory = ({
       type: KmsDataKey.Organization,
       orgId
     });
+
+    // SECURITY: warn the operator if another SAML config on the same instance uses the
+    // same IdP issuer. Because the audience is currently a shared `SITE_URL`, two
+    // configs that share issuer + certificate are theoretically vulnerable to cross-org
+    // replay. passport-saml still enforces per-config issuer + cert validation, so the
+    // replay is only possible when the two configs genuinely share the same IdP app.
+    // A warning here makes the risk visible to admins. O(N) in number of SAML configs,
+    // which is fine (a handful per instance).
+    try {
+      const allSamlConfigs = await samlConfigDAL.find({});
+      const otherConfigs = allSamlConfigs.filter((existing) => existing.orgId !== orgId);
+      for (const existing of otherConfigs) {
+        try {
+          const { decryptor } = await kmsService.createCipherPairWithDataKey({
+            type: KmsDataKey.Organization,
+            orgId: existing.orgId
+          });
+          const existingIssuer = decryptor({ cipherTextBlob: existing.encryptedSamlIssuer }).toString();
+          if (existingIssuer === issuer) {
+            logger.warn(
+              `createSamlCfg: SAML issuer is already in use by another organization on this instance [issuer=${issuer}] [orgId=${orgId}] [conflictOrgId=${existing.orgId}]. Ensure each SAML application in your IdP is distinct per organization to prevent cross-org assertion replay.`
+            );
+          }
+        } catch (err) {
+          // If decryption fails for any existing config (e.g., missing KMS access), skip
+          // it rather than failing creation of the new config.
+          logger.debug(err, `createSamlCfg: failed to decrypt existing SAML issuer during duplicate check`);
+        }
+      }
+    } catch (err) {
+      logger.debug(err, "createSamlCfg: failed to enumerate existing SAML configs during duplicate check");
+    }
 
     const samlConfig = await samlConfigDAL.create({
       orgId,

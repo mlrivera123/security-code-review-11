@@ -14,9 +14,9 @@ import { LicenseType } from "@app/ee/services/license/license-types";
 import { getConfig, overridableKeys } from "@app/lib/config/env";
 import { crypto } from "@app/lib/crypto/cryptography";
 import { BadRequestError } from "@app/lib/errors";
-import { invalidateCacheLimit, readLimit, writeLimit } from "@app/server/config/rateLimiter";
+import { bootstrapLimit, invalidateCacheLimit, readLimit, writeLimit } from "@app/server/config/rateLimiter";
 import { addAuthOriginDomainCookie } from "@app/server/lib/cookie";
-import { GenericResourceNameSchema } from "@app/server/lib/schemas";
+import { GenericResourceNameSchema, UserPasswordPolicySchema } from "@app/server/lib/schemas";
 import { getTelemetryDistinctId } from "@app/server/lib/telemetry";
 import { verifySuperAdmin } from "@app/server/plugins/auth/superAdmin";
 import { verifyAuth } from "@app/server/plugins/auth/verify-auth";
@@ -149,7 +149,9 @@ export const registerAdminRouter = async (server: FastifyZodProvider) => {
       });
     },
     handler: async (req) => {
-      const config = await server.services.superAdmin.updateServerCfg(req.body, req.permission.id);
+      const config = await server.services.superAdmin.updateServerCfg(req.body, req.permission.id, {
+        source: "adminRoute"
+      });
       return { config };
     }
   });
@@ -427,7 +429,12 @@ export const registerAdminRouter = async (server: FastifyZodProvider) => {
             fields: z
               .object({
                 key: z.string(),
+                // `value` is kept for API backwards compatibility but is always an empty
+                // string. Plaintext env override values are never returned to avoid leaking
+                // OAuth client secrets, AWS keys, and other credentials over the network.
+                // Use `hasOverrideValue` to determine whether an override is currently set.
                 value: z.string(),
+                hasOverrideValue: z.boolean(),
                 hasEnvEntry: z.boolean(),
                 description: z.string().optional()
               })
@@ -606,7 +613,7 @@ export const registerAdminRouter = async (server: FastifyZodProvider) => {
       operationId: "adminSignUp",
       body: z.object({
         email: z.string().email().trim(),
-        password: z.string().trim(),
+        password: UserPasswordPolicySchema,
         firstName: z.string().trim(),
         lastName: z.string().trim().optional()
       }),
@@ -753,13 +760,16 @@ export const registerAdminRouter = async (server: FastifyZodProvider) => {
     method: "POST",
     url: "/bootstrap",
     config: {
-      rateLimit: writeLimit
+      rateLimit: bootstrapLimit
     },
     schema: {
       hide: false,
       body: z.object({
         email: z.string().email().trim().min(1),
-        password: z.string().trim().min(1),
+        // Use the shared user-password policy (min 12, max 72). The bootstrap endpoint
+        // used to accept any 1-character password, which was a deliberate footgun for
+        // the first user on the instance.
+        password: UserPasswordPolicySchema,
         organization: z.string().trim().min(1)
       }),
       response: {
@@ -792,7 +802,12 @@ export const registerAdminRouter = async (server: FastifyZodProvider) => {
     handler: async (req) => {
       const { user, organization, machineIdentity } = await server.services.superAdmin.bootstrapInstance({
         ...req.body,
-        organizationName: req.body.organization
+        organizationName: req.body.organization,
+        bootstrapSecret:
+          typeof req.headers["x-infisical-bootstrap-secret"] === "string"
+            ? req.headers["x-infisical-bootstrap-secret"]
+            : undefined,
+        callerIp: req.realIp
       });
 
       await server.services.telemetry.sendPostHogEvents({

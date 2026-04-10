@@ -10,7 +10,9 @@ import { addAuthOriginDomainCookie } from "@app/server/lib/cookie";
 import { AuthModeMfaJwtTokenPayload, AuthTokenType, MfaMethod } from "@app/services/auth/auth-type";
 
 const handleMfaVerification = async (
-  req: FastifyRequest & { mfa: { userId: string; orgId?: string; user: TUsers } },
+  req: FastifyRequest & {
+    mfa: { userId: string; orgId?: string; user: TUsers; pinnedMfaMethod?: MfaMethod };
+  },
   res: FastifyReply,
   server: FastifyZodProvider,
   mfaToken: string,
@@ -22,6 +24,16 @@ const handleMfaVerification = async (
   if (!userAgent) throw new Error("user agent header is required");
   if (!mfaJwtToken) throw new Error("authorization header is required");
   const appCfg = getConfig();
+
+  // SECURITY: if the MFA JWT pinned a specific method at login time, reject any verify
+  // request that asks for a different method. Without this check a user with TOTP or
+  // WebAuthn configured could be bypassed via email MFA by an attacker who has the
+  // password + access to the victim's mailbox — a classic MFA downgrade.
+  // Recovery codes are a sanctioned bypass for the TOTP factor only; the service-layer
+  // `verifyWithUserRecoveryCode` enforces that the user actually has TOTP configured.
+  if (req.mfa.pinnedMfaMethod && !isRecoveryCode && req.mfa.pinnedMfaMethod !== mfaMethod) {
+    throw new Error(`MFA method ${mfaMethod} not allowed. This session requires ${req.mfa.pinnedMfaMethod}.`);
+  }
 
   const { user, token } = await server.services.login.verifyMfaToken({
     userAgent,
@@ -69,12 +81,22 @@ export const registerMfaRouter = async (server: FastifyZodProvider) => {
       return res;
     }
 
-    const decodedToken = crypto.jwt().verify(token, cfg.AUTH_SECRET) as AuthModeMfaJwtTokenPayload;
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(token, cfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as AuthModeMfaJwtTokenPayload;
     if (decodedToken.authTokenType !== AuthTokenType.MFA_TOKEN) throw new Error("Unauthorized access");
 
     const user = await server.store.user.findById(decodedToken.userId);
     if (!user) throw new Error("User not found");
-    req.mfa = { userId: user.id, user, orgId: decodedToken.organizationId };
+    req.mfa = {
+      userId: user.id,
+      user,
+      orgId: decodedToken.organizationId,
+      // The server-decided MFA method is pinned in the JWT; the verify route uses it
+      // to reject downgrade attempts where the client asks for a weaker factor.
+      pinnedMfaMethod: decodedToken.mfaMethod
+    };
   });
 
   server.route({
@@ -92,7 +114,9 @@ export const registerMfaRouter = async (server: FastifyZodProvider) => {
       }
     },
     handler: async (req) => {
-      await server.services.login.resendMfaToken(req.mfa.userId);
+      // Pass through the JWT-pinned MFA method so the service refuses to send an
+      // email code when the session requires a non-email factor.
+      await server.services.login.resendMfaToken(req.mfa.userId, req.mfa.pinnedMfaMethod);
       return { message: "Successfully send new mfa code" };
     }
   });

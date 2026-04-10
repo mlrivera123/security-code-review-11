@@ -81,7 +81,10 @@ export const identityAccessTokenServiceFactory = ({
   const renewAccessToken = async ({ accessToken }: TRenewAccessTokenDTO) => {
     const appCfg = getConfig();
 
-    const decodedToken = crypto.jwt().verify(accessToken, appCfg.AUTH_SECRET) as TIdentityAccessTokenJwtPayload;
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(accessToken, appCfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as TIdentityAccessTokenJwtPayload;
     if (decodedToken.authTokenType !== AuthTokenType.IDENTITY_ACCESS_TOKEN) {
       throw new BadRequestError({ message: "Only identity access tokens can be renewed" });
     }
@@ -163,7 +166,10 @@ export const identityAccessTokenServiceFactory = ({
   const revokeAccessToken = async (accessToken: string) => {
     const appCfg = getConfig();
 
-    const decodedToken = crypto.jwt().verify(accessToken, appCfg.AUTH_SECRET) as TIdentityAccessTokenJwtPayload & {
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(accessToken, appCfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as TIdentityAccessTokenJwtPayload & {
       identityAccessTokenId: string;
     };
     if (decodedToken.authTokenType !== AuthTokenType.IDENTITY_ACCESS_TOKEN) {
@@ -184,8 +190,15 @@ export const identityAccessTokenServiceFactory = ({
   };
 
   const fnValidateIdentityAccessToken = async (token: TIdentityAccessTokenJwtPayload, ipAddress?: string) => {
+    // SECURITY: filter out revoked tokens. Previously this query did not filter by
+    // `isAccessTokenRevoked`, so a revoked token remained valid on every request path
+    // until the hourly cleanup cron deleted the row — giving any compromised machine
+    // identity an up-to-60-minute window after the admin clicked "revoke". The `renew`
+    // and `revoke` endpoints already filter correctly; this brings the hot-path
+    // validator in line with them.
     const identityAccessToken = await identityAccessTokenDAL.findOne({
-      [`${TableName.IdentityAccessToken}.id` as "id"]: token.identityAccessTokenId
+      [`${TableName.IdentityAccessToken}.id` as "id"]: token.identityAccessTokenId,
+      isAccessTokenRevoked: false
     });
     if (!identityAccessToken) throw new UnauthorizedError({ message: "No identity access token found" });
 

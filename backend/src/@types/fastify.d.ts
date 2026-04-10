@@ -71,7 +71,7 @@ import { TApprovalPolicyServiceFactory } from "@app/services/approval-policy/app
 import { TAuthLoginFactory } from "@app/services/auth/auth-login-service";
 import { TAuthPasswordFactory } from "@app/services/auth/auth-password-service";
 import { TAuthSignupFactory } from "@app/services/auth/auth-signup-service";
-import { ActorAuthMethod, ActorType } from "@app/services/auth/auth-type";
+import { ActorAuthMethod, ActorType, MfaMethod } from "@app/services/auth/auth-type";
 import { TAuthTokenServiceFactory } from "@app/services/auth-token/auth-token-service";
 import { TCertificateServiceFactory } from "@app/services/certificate/certificate-service";
 import { TCaAutoRenewalQueueFactory } from "@app/services/certificate-authority/ca-auto-renewal-queue";
@@ -213,6 +213,10 @@ declare module "fastify" {
       userId: string;
       orgId?: string;
       user: TUsers;
+      // The MFA method the server decided on at login time, pinned in the MFA JWT.
+      // The verify endpoint enforces that the client cannot request a different method
+      // (e.g. asking for email MFA when TOTP/WebAuthn is configured).
+      pinnedMfaMethod?: MfaMethod;
     };
     // identity injection. depending on which kinda of token the information is filled in auth
     auth: TAuthMode;

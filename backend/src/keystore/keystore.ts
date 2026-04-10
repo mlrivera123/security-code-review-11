@@ -1,3 +1,5 @@
+import nodeCrypto from "node:crypto";
+
 import type { Cluster } from "ioredis";
 import { Redis } from "ioredis";
 import { Knex } from "knex";
@@ -187,7 +189,11 @@ export type TKeyStoreFactory = {
 
 const pickPrimaryOrSecondaryRedis = (primary: Redis | Cluster, secondaries?: Array<Redis | Cluster>) => {
   if (!secondaries || !secondaries.length) return primary;
-  const selectedReplica = secondaries[Math.floor(Math.random() * secondaries.length)];
+  // Use crypto.randomInt for replica selection. `Math.random()` is fine for balancing
+  // but this keeps the codebase free of predictable-PRNG calls so a future copy-paste
+  // into a security-sensitive context (token generation, etc.) is less likely to leak
+  // in via cargo-cult. See L-12 in the security review.
+  const selectedReplica = secondaries[nodeCrypto.randomInt(secondaries.length)];
   return selectedReplica;
 };
 

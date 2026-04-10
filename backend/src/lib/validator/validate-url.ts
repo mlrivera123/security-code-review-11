@@ -1,4 +1,6 @@
 import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 
 import { isIPv4 } from "net";
 import RE2 from "re2";
@@ -10,10 +12,20 @@ import { request } from "@app/lib/config/request";
 import { BadRequestError } from "../errors";
 import { isPrivateIp } from "../ip/ipRange";
 
-export const blockLocalAndPrivateIpAddresses = async (url: string, isGateway = false) => {
+/**
+ * Validates that a URL's hostname resolves to non-internal, non-private IPs and returns
+ * the set of resolved IPv4 addresses that passed the check. The returned IPs should be
+ * used to pin the subsequent HTTP connection so that a DNS-rebinding adversary cannot
+ * switch the target between the time-of-check and the time-of-use.
+ *
+ * Previously this function returned void; the caller then handed the original URL to
+ * axios, which performed its own DNS lookup, opening a TOCTOU window for DNS rebinding
+ * attacks against the cloud metadata service (169.254.169.254), the Infisical DB, etc.
+ */
+export const blockLocalAndPrivateIpAddresses = async (url: string, isGateway = false): Promise<string[]> => {
   const appCfg = getConfig();
 
-  if (appCfg.isDevelopmentMode || isGateway) return;
+  if (appCfg.isDevelopmentMode || isGateway) return [];
 
   const validUrl = new URL(url);
 
@@ -48,6 +60,31 @@ export const blockLocalAndPrivateIpAddresses = async (url: string, isGateway = f
   const isInternalIp = inputHostIps.some((el) => isPrivateIp(el));
   if (isInternalIp && !appCfg.ALLOW_INTERNAL_IP_CONNECTIONS)
     throw new BadRequestError({ message: "Local IPs not allowed as URL" });
+
+  return inputHostIps;
+};
+
+/**
+ * Build an http(s).Agent whose DNS lookup is pinned to the given set of IPv4 addresses.
+ * This is what actually closes the DNS-rebinding window for SSRF: axios / jwks-rsa / etc.
+ * will call agent.lookup() on the hostname, and we will return a pre-validated IP that
+ * was checked against the private-IP blocklist, not a fresh DNS query.
+ */
+export const buildSsrfPinnedAgent = (protocol: string, allowedIps: string[]) => {
+  if (allowedIps.length === 0) return undefined;
+  // Iterate through the allowed IPs in round-robin so that we don't always hit the first.
+  let rrIdx = 0;
+  const pinnedLookup: http.AgentOptions["lookup"] = (_hostname, _options, callback) => {
+    const ip = allowedIps[rrIdx % allowedIps.length];
+    rrIdx += 1;
+    // family 4 because blockLocalAndPrivateIpAddresses only returns IPv4 addresses today
+    callback(null, ip, 4);
+  };
+
+  if (protocol === "https:") {
+    return new https.Agent({ lookup: pinnedLookup, keepAlive: false });
+  }
+  return new http.Agent({ lookup: pinnedLookup, keepAlive: false });
 };
 
 type FQDNOptions = {
@@ -165,22 +202,28 @@ type SsrfSafeRequestOptions = {
  * Blocks:
  * - Local/private IPs (loopback, link-local, RFC 1918 addresses)
  * - Infisical's own infrastructure (DB, Redis, etc.)
+ *
+ * Returns the set of resolved IPv4 addresses that passed the check, so the caller
+ * can pin the actual TCP connection to those IPs (closing the DNS-rebinding TOCTOU
+ * window between validation and connect()).
  */
 export const validateSsrfUrl = async (
   url: string,
   options?: Pick<SsrfSafeRequestOptions, "allowPrivateIps">
-): Promise<void> => {
+): Promise<string[]> => {
   if (options?.allowPrivateIps) {
-    return;
+    return [];
   }
 
   const parsedUrl = new URL(url);
 
-  // Block local/private IPs
-  await blockLocalAndPrivateIpAddresses(url, false);
+  // Block local/private IPs and capture the resolved IPs for pinning.
+  const allowedIps = await blockLocalAndPrivateIpAddresses(url, false);
 
   // Also block Infisical's own infrastructure (DB, Redis, etc.)
   await verifyHostInputValidity({ host: parsedUrl.hostname, isGateway: false, isDynamicSecret: false });
+
+  return allowedIps;
 };
 
 /**
@@ -188,6 +231,10 @@ export const validateSsrfUrl = async (
  * Disables automatic redirects and manually follows them while validating each hop.
  * This prevents redirect-based SSRF bypasses where the initial URL is valid but
  * redirects to an internal/private IP address.
+ *
+ * Pins the underlying socket's DNS lookup to the pre-validated IP set so axios cannot
+ * perform a second, independent DNS query that resolves to an internal IP after our
+ * check has passed (DNS rebinding).
  */
 export const ssrfSafeGet = async <T>(
   url: string,
@@ -197,14 +244,18 @@ export const ssrfSafeGet = async <T>(
   let redirectCount = 0;
 
   while (redirectCount <= MAX_SAFE_REDIRECTS) {
-    // Validate URL before each request (including redirects)
+    // Validate URL before each request (including redirects) and grab the pinned IPs.
     // eslint-disable-next-line no-await-in-loop
-    await validateSsrfUrl(currentUrl, options);
+    const allowedIps = await validateSsrfUrl(currentUrl, options);
+    const parsed = new URL(currentUrl);
+    const agent = options?.allowPrivateIps ? undefined : buildSsrfPinnedAgent(parsed.protocol, allowedIps);
 
     // eslint-disable-next-line no-await-in-loop
     const response = await request.get<T>(currentUrl, {
       maxRedirects: 0,
-      validateStatus: options?.validateStatus ?? ((status) => status >= 200 && status < 400)
+      validateStatus: options?.validateStatus ?? ((status) => status >= 200 && status < 400),
+      httpAgent: parsed.protocol === "http:" ? agent : undefined,
+      httpsAgent: parsed.protocol === "https:" ? agent : undefined
     });
 
     // Check if it's a redirect
@@ -238,17 +289,22 @@ export const ssrfSafeGet = async <T>(
 
 /**
  * Makes an HTTP POST request with SSRF protection.
- * Validates the URL before making the request and disables redirects.
+ * Validates the URL before making the request, pins DNS to the validated IPs, and
+ * disables redirects.
  */
 export const ssrfSafePost = async <T>(
   url: string,
   data: unknown,
   options?: Pick<SsrfSafeRequestOptions, "allowPrivateIps"> & { headers?: Record<string, string> }
 ): Promise<{ data: T }> => {
-  await validateSsrfUrl(url, options);
+  const allowedIps = await validateSsrfUrl(url, options);
+  const parsed = new URL(url);
+  const agent = options?.allowPrivateIps ? undefined : buildSsrfPinnedAgent(parsed.protocol, allowedIps);
 
   return request.post<T>(url, data, {
     headers: options?.headers,
-    maxRedirects: 0
+    maxRedirects: 0,
+    httpAgent: parsed.protocol === "http:" ? agent : undefined,
+    httpsAgent: parsed.protocol === "https:" ? agent : undefined
   });
 };

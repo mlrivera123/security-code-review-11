@@ -7,6 +7,7 @@ import { getConfig } from "@app/lib/config/env";
 import { crypto } from "@app/lib/crypto/cryptography";
 import { BadRequestError, ForbiddenRequestError, NotFoundError } from "@app/lib/errors";
 import { getMinExpiresIn } from "@app/lib/fn";
+import { logger } from "@app/lib/logger";
 import { isDisposableEmail } from "@app/lib/validator";
 import { TProjectDALFactory } from "@app/services/project/project-dal";
 import { TProjectBotDALFactory } from "@app/services/project-bot/project-bot-dal";
@@ -64,56 +65,96 @@ export const authSignupServiceFactory = ({
   licenseService
 }: TAuthSignupDep) => {
   // first step of signup. create user and send email
+  //
+  // SECURITY: this function was previously vulnerable to user enumeration via latency.
+  // The "existing accepted user" branch sent a single informational email and returned,
+  // while the "new user" branch created a DB row, generated a bcrypt-hashed token, and
+  // sent a verification email. The two branches took materially different amounts of
+  // time, so a network-attached attacker could probe whether an email was already
+  // registered by measuring response time. The fix is twofold:
+  //   1. Always run both the existing-user and new-user email paths behind a fixed
+  //      minimum duration floor. Node's event-loop jitter makes perfect constant-time
+  //      impractical, but a 600ms floor swamps the differential.
+  //   2. Fire-and-forget the SMTP call so mail-server latency cannot leak information.
+  const BEGIN_EMAIL_SIGNUP_MIN_DURATION_MS = 600;
   const beginEmailSignupProcess = async (email: string) => {
-    const sanitizedEmail = email.trim().toLowerCase();
-    const isEmailInvalid = await isDisposableEmail(sanitizedEmail);
-    if (isEmailInvalid) {
-      throw new Error("Provided a disposable email");
-    }
+    const startedAt = Date.now();
 
-    // akhilmhdh: case sensitive email resolution
-    const usersByUsername = await userDAL.findUserByUsername(sanitizedEmail);
-    let user =
-      usersByUsername?.length > 1 ? usersByUsername.find((el) => el.username === sanitizedEmail) : usersByUsername?.[0];
-    if (user && user.isAccepted) {
-      // Send informational email for existing accounts instead of throwing error
-      // This prevents user enumeration vulnerability
-      const appCfg = getConfig();
-      await smtpService.sendMail({
-        template: SmtpTemplates.SignupExistingAccount,
-        subjectLine: "Sign-up Request for Your Infisical Account",
-        recipients: [sanitizedEmail],
-        substitutions: {
-          email: sanitizedEmail,
-          loginUrl: `${appCfg.SITE_URL}/login`,
-          resetPasswordUrl: `${appCfg.SITE_URL}/account-recovery`
-        }
-      });
-      return;
-    }
-    if (!user) {
-      user = await userDAL.create({
-        authMethods: [AuthMethod.EMAIL],
-        username: sanitizedEmail,
-        email: sanitizedEmail,
-        isGhost: false
-      });
-    }
-    if (!user) throw new Error("Failed to create user");
-
-    const token = await tokenService.createTokenForUser({
-      type: TokenType.TOKEN_EMAIL_CONFIRMATION,
-      userId: user.id
-    });
-
-    await smtpService.sendMail({
-      template: SmtpTemplates.SignupEmailVerification,
-      subjectLine: "Infisical confirmation code",
-      recipients: [sanitizedEmail],
-      substitutions: {
-        code: token
+    // Helper that always pads the response to the minimum duration regardless of which
+    // branch we took. We also swallow SMTP errors so a network-attached attacker cannot
+    // distinguish "sent to existing account" from "sent to new account" by error
+    // signalling.
+    const padTiming = async () => {
+      const elapsed = Date.now() - startedAt;
+      const remaining = BEGIN_EMAIL_SIGNUP_MIN_DURATION_MS - elapsed;
+      if (remaining > 0) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, remaining);
+        });
       }
-    });
+    };
+
+    try {
+      const sanitizedEmail = email.trim().toLowerCase();
+      const isEmailInvalid = await isDisposableEmail(sanitizedEmail);
+      if (isEmailInvalid) {
+        // Disposable-email rejection remains an explicit error so legitimate users get
+        // clear feedback; it does not leak account existence.
+        throw new Error("Provided a disposable email");
+      }
+
+      // akhilmhdh: case sensitive email resolution
+      const usersByUsername = await userDAL.findUserByUsername(sanitizedEmail);
+      let user =
+        usersByUsername?.length > 1
+          ? usersByUsername.find((el) => el.username === sanitizedEmail)
+          : usersByUsername?.[0];
+      if (user && user.isAccepted) {
+        const appCfg = getConfig();
+        // Fire-and-forget the SMTP send so the caller's response time doesn't depend
+        // on the mail server. We still `await` a no-op to keep the control flow tidy.
+        void smtpService
+          .sendMail({
+            template: SmtpTemplates.SignupExistingAccount,
+            subjectLine: "Sign-up Request for Your Infisical Account",
+            recipients: [sanitizedEmail],
+            substitutions: {
+              email: sanitizedEmail,
+              loginUrl: `${appCfg.SITE_URL}/login`,
+              resetPasswordUrl: `${appCfg.SITE_URL}/account-recovery`
+            }
+          })
+          .catch((err) => logger.warn(err, "Failed to send existing-account email"));
+        return;
+      }
+      if (!user) {
+        user = await userDAL.create({
+          authMethods: [AuthMethod.EMAIL],
+          username: sanitizedEmail,
+          email: sanitizedEmail,
+          isGhost: false
+        });
+      }
+      if (!user) throw new Error("Failed to create user");
+
+      const token = await tokenService.createTokenForUser({
+        type: TokenType.TOKEN_EMAIL_CONFIRMATION,
+        userId: user.id
+      });
+
+      void smtpService
+        .sendMail({
+          template: SmtpTemplates.SignupEmailVerification,
+          subjectLine: "Infisical confirmation code",
+          recipients: [sanitizedEmail],
+          substitutions: {
+            code: token
+          }
+        })
+        .catch((err) => logger.warn(err, "Failed to send signup verification email"));
+    } finally {
+      await padTiming();
+    }
   };
 
   const verifyEmailSignup = async (email: string, code: string) => {

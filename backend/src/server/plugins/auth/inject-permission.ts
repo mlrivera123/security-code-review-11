@@ -9,6 +9,12 @@ export const injectPermission = fp(async (server) => {
   server.addHook("onRequest", async (req) => {
     if (!req.auth) return;
 
+    // SECURITY / OBSERVABILITY: the per-request "injecting permissions for X" lines were
+    // previously logged at `info`, which in high-traffic environments dumps every user
+    // ID / identity ID / service token ID / SCIM token ID to stdout on every request.
+    // That is both PII noise in log aggregators and a potential credential-identifier
+    // leak. Moved to `debug` so operators can opt-in when diagnosing auth issues but
+    // production defaults are quiet.
     if (req.auth.actor === ActorType.USER) {
       req.permission = {
         type: ActorType.USER,
@@ -19,7 +25,7 @@ export const injectPermission = fp(async (server) => {
         parentOrgId: req.auth.parentOrgId
       };
 
-      logger.info(
+      logger.debug(
         `injectPermission: Injecting permissions for [permissionsForIdentity=${req.auth.userId}] [type=${ActorType.USER}]`
       );
     } else if (req.auth.actor === ActorType.IDENTITY) {
@@ -32,7 +38,7 @@ export const injectPermission = fp(async (server) => {
         parentOrgId: req.auth.parentOrgId
       };
 
-      logger.info(
+      logger.debug(
         `injectPermission: Injecting permissions for [permissionsForIdentity=${req.auth.identityId}] [type=${ActorType.IDENTITY}]`
       );
     } else if (req.auth.actor === ActorType.SERVICE) {
@@ -45,7 +51,7 @@ export const injectPermission = fp(async (server) => {
         authMethod: null
       };
 
-      logger.info(
+      logger.debug(
         `injectPermission: Injecting permissions for [permissionsForIdentity=${req.auth.serviceTokenId}] [type=${ActorType.SERVICE}]`
       );
     } else if (req.auth.actor === ActorType.SCIM_CLIENT) {
@@ -58,7 +64,7 @@ export const injectPermission = fp(async (server) => {
         authMethod: null
       };
 
-      logger.info(
+      logger.debug(
         `injectPermission: Injecting permissions for [permissionsForIdentity=${req.auth.scimTokenId}] [type=${ActorType.SCIM_CLIENT}]`
       );
     }

@@ -106,6 +106,19 @@ export const invalidateCacheLimit: RateLimitOptions = {
   keyGenerator: (req) => req.realIp
 };
 
+// POST /api/v1/admin/bootstrap is exceptionally sensitive: it creates the initial super-admin
+// and an instance-admin identity token. It should only be reachable by the operator during
+// initial setup, so a very tight rate limit guards against brute-forcing the bootstrap secret
+// (when configured) and limits damage from race-condition attacks on fresh installs. On
+// self-hosted instances where the global rate limiter is not registered, this per-route limit
+// is the only rate limit that applies to this endpoint.
+export const bootstrapLimit: RateLimitOptions = {
+  timeWindow: 60 * 1000,
+  hook: "preValidation",
+  max: 3,
+  keyGenerator: (req) => req.realIp
+};
+
 // Makes spamming "request access" harder, preventing email DDoS
 export const requestAccessLimit: RateLimitOptions = {
   timeWindow: 60 * 1000,

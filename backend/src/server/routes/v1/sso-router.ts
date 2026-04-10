@@ -18,6 +18,7 @@ import { z } from "zod";
 
 import { INFISICAL_PROVIDER_GITHUB_ACCESS_TOKEN } from "@app/lib/config/const";
 import { getConfig } from "@app/lib/config/env";
+import { request } from "@app/lib/config/request";
 import { BadRequestError, NotFoundError } from "@app/lib/errors";
 import { logger } from "@app/lib/logger";
 import { ms } from "@app/lib/ms";
@@ -144,9 +145,14 @@ export const registerOauthMiddlewares = (server: FastifyZodProvider) => {
         // eslint-disable-next-line
         async (req: any, accessToken: string, _refreshToken: string, _profile: any, done: Function) => {
           const ghEmails = await fetchGithubEmails(accessToken);
-          const { email } = ghEmails.filter((gitHubEmail) => gitHubEmail.primary)[0];
+          // SECURITY: only accept a primary email that GitHub has also marked as verified.
+          // Previously the code only filtered on `primary`, but self-hosted GitHub instances
+          // (and certain enterprise SSO-linked accounts) can return an unverified primary
+          // email, which makes account takeover by email match possible.
+          const primaryVerifiedEmail = ghEmails.find((gitHubEmail) => gitHubEmail.primary && gitHubEmail.verified);
+          const email = primaryVerifiedEmail?.email;
 
-          if (!email) throw new Error("No primary email found");
+          if (!email) throw new Error("No verified primary GitHub email found");
 
           try {
             // profile does not get automatically populated so we need to manually fetch user info
@@ -227,10 +233,52 @@ export const registerOauthMiddlewares = (server: FastifyZodProvider) => {
           state: true,
           pkce: true
         },
-        async (req: any, _accessToken: string, _refreshToken: string, profile: any, cb: any) => {
+        async (req: any, accessToken: string, _refreshToken: string, profile: any, cb: any) => {
           const email = profile.emails[0].value;
 
           try {
+            // SECURITY: verify that GitLab has confirmed this email before trusting it.
+            // `passport-gitlab2` does not propagate the `confirmed_at` field into
+            // profile.emails, so an attacker on a permissive self-hosted GitLab can
+            // return an unverified email matching a victim's Infisical account. We
+            // fetch the authenticated user directly from GitLab's /api/v4/user endpoint
+            // and refuse to proceed unless the primary email has been confirmed.
+            try {
+              const gitlabApiBase = (appCfg.CLIENT_GITLAB_LOGIN_URL || "https://gitlab.com").replace(/\/$/, "");
+              const gitlabUserResp = await request.get<{
+                email: string;
+                confirmed_at: string | null;
+                state?: string;
+              }>(`${gitlabApiBase}/api/v4/user`, {
+                headers: { Authorization: `Bearer ${accessToken}` },
+                timeout: 10_000
+              });
+
+              if (!gitlabUserResp.data?.confirmed_at) {
+                throw new BadRequestError({
+                  message: "GitLab account email is not verified. Confirm your email with GitLab before signing in."
+                });
+              }
+              if (
+                gitlabUserResp.data.email &&
+                gitlabUserResp.data.email.toLowerCase() !== String(email).toLowerCase()
+              ) {
+                // Defensive: passport's profile.email must match what GitLab thinks the
+                // primary email is. If they disagree, bail out rather than pick one.
+                throw new BadRequestError({
+                  message: "GitLab email mismatch between profile and API. Refusing to sign in."
+                });
+              }
+            } catch (err) {
+              // If we can't fetch the user, fail closed — better to block a legitimate
+              // login than to trust an unverified email.
+              if (err instanceof BadRequestError) throw err;
+              logger.warn(err, "Failed to verify GitLab email confirmation; refusing login");
+              throw new BadRequestError({
+                message: "Failed to verify GitLab email. Please try again."
+              });
+            }
+
             const callbackPort = req.session.get("callbackPort");
 
             const { isUserCompleted, providerAuthToken, user, orgId, orgName } =

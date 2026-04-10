@@ -5,7 +5,7 @@ import { getConfig } from "@app/lib/config/env";
 import { ForbiddenRequestError } from "@app/lib/errors";
 import { authRateLimit, smtpRateLimit } from "@app/server/config/rateLimiter";
 import { addAuthOriginDomainCookie } from "@app/server/lib/cookie";
-import { GenericResourceNameSchema } from "@app/server/lib/schemas";
+import { GenericResourceNameSchema, UserPasswordPolicySchema } from "@app/server/lib/schemas";
 import { getServerCfg } from "@app/services/super-admin/super-admin-service";
 import { PostHogEventTypes } from "@app/services/telemetry/telemetry-types";
 
@@ -103,7 +103,7 @@ export const registerSignupRouter = async (server: FastifyZodProvider) => {
           lastName: z.string().trim().optional(),
           providerAuthToken: z.string().trim().optional().nullish(),
           attributionSource: z.string().trim().optional(),
-          password: z.string()
+          password: UserPasswordPolicySchema
         })
         .and(
           z.preprocess(
@@ -206,7 +206,7 @@ export const registerSignupRouter = async (server: FastifyZodProvider) => {
       operationId: "completeAccountInviteV3",
       body: z.object({
         email: z.string().email().trim(),
-        password: z.string(),
+        password: UserPasswordPolicySchema,
         firstName: z.string().trim(),
         lastName: z.string().trim().optional(),
         tokenMetadata: z.string().optional()

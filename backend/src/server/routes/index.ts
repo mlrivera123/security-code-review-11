@@ -2956,6 +2956,7 @@ export const registerRoutes = async (
     authTokenService: tokenService,
     aiMcpActivityLogService,
     userDAL,
+    orgDAL,
     permissionService,
     gatewayV2Service
   });

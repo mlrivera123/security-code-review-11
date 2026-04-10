@@ -13,7 +13,13 @@ import { KeyStorePrefixes, TKeyStoreFactory } from "@app/keystore/keystore";
 import { getConfig } from "@app/lib/config/env";
 import { crypto as cryptoModule } from "@app/lib/crypto";
 import { DatabaseErrorCode } from "@app/lib/error-codes";
-import { BadRequestError, DatabaseError, NotFoundError, UnauthorizedError } from "@app/lib/errors";
+import {
+  BadRequestError,
+  DatabaseError,
+  ForbiddenRequestError,
+  NotFoundError,
+  UnauthorizedError
+} from "@app/lib/errors";
 import { GatewayProxyProtocol } from "@app/lib/gateway";
 import { setupRelayServer } from "@app/lib/gateway-v2/gateway-v2";
 import { logger } from "@app/lib/logger";
@@ -23,6 +29,7 @@ import { ActorType, AuthMethod, AuthTokenType } from "@app/services/auth/auth-ty
 import { TAuthTokenServiceFactory } from "@app/services/auth-token/auth-token-service";
 import { TKmsServiceFactory } from "@app/services/kms/kms-service";
 import { KmsDataKey } from "@app/services/kms/kms-types";
+import { TOrgDALFactory } from "@app/services/org/org-dal";
 import { TUserDALFactory } from "@app/services/user/user-dal";
 
 import { TAiMcpActivityLogServiceFactory } from "../ai-mcp-activity-log/ai-mcp-activity-log-service";
@@ -77,6 +84,9 @@ type TAiMcpEndpointServiceFactoryDep = {
   keyStore: Pick<TKeyStoreFactory, "setItemWithExpiry" | "getItem" | "deleteItem">;
   authTokenService: Pick<TAuthTokenServiceFactory, "getUserTokenSessionById">;
   userDAL: TUserDALFactory;
+  // Needed to enforce org-level MFA during the MCP OAuth finalize step so we cannot mint
+  // MCP access tokens with `isMfaVerified: true` for users who never completed MFA.
+  orgDAL: Pick<TOrgDALFactory, "findOne">;
   permissionService: Pick<TPermissionServiceFactory, "getProjectPermission">;
   gatewayV2Service: Pick<TGatewayV2ServiceFactory, "getPlatformConnectionDetailsByGatewayId">;
 };
@@ -101,6 +111,11 @@ const OauthChallengeCodeSchema = z.object({
   endpointId: z.string(),
   expiry: z.string(),
   redirectUri: z.string(),
+  // MFA state captured at finalize time. `oauthTokenExchange` must use this value
+  // (not a hard-coded `true`) when signing the eventual access token, otherwise an MCP
+  // OAuth flow can be used to bypass org/user MFA enforcement.
+  isMfaVerified: z.boolean().default(false),
+  mfaMethod: z.string().optional(),
   userInfo: z.object({
     tokenId: z.string(),
     orgId: z.string(),
@@ -135,6 +150,7 @@ export const aiMcpEndpointServiceFactory = ({
   keyStore,
   authTokenService,
   userDAL,
+  orgDAL,
   permissionService,
   gatewayV2Service
 }: TAiMcpEndpointServiceFactoryDep) => {
@@ -1049,7 +1065,9 @@ export const aiMcpEndpointServiceFactory = ({
     userInfo,
     permission,
     userAgent,
-    userIp
+    userIp,
+    isMfaVerified,
+    mfaMethod
   }: TOAuthFinalizeDTO) => {
     const oauthClientCache = await keyStore.getItem(KeyStorePrefixes.AiMcpEndpointOAuthClient(clientId));
     if (!oauthClientCache) {
@@ -1063,6 +1081,23 @@ export const aiMcpEndpointServiceFactory = ({
     const endpoint = await aiMcpEndpointDAL.findById(endpointId);
     if (!endpoint) {
       throw new NotFoundError({ message: `MCP endpoint with ID '${endpointId}' not found` });
+    }
+
+    // SECURITY: enforce MFA if the user or org require it. Without this check, a user
+    // with a pre-MFA JWT (e.g. recently-issued, MFA not yet satisfied) could complete
+    // the MCP OAuth flow and end up with an access token that bypasses MFA enforcement.
+    // We do not attempt to initiate a fresh MFA challenge here — the caller is expected
+    // to complete normal login (including MFA) before starting the MCP OAuth flow.
+    const [org, fullUser] = await Promise.all([
+      orgDAL.findOne({ id: permission.orgId }),
+      userDAL.findById(permission.id)
+    ]);
+    const shouldCheckMfa = Boolean(org?.enforceMfa) || Boolean(fullUser?.isMfaEnabled);
+    if (shouldCheckMfa && !isMfaVerified) {
+      throw new ForbiddenRequestError({
+        message:
+          "MFA is required for this organization or user. Complete the normal login flow (including MFA) before authorizing an MCP OAuth client."
+      });
     }
 
     // Check Connect permission at authorization time
@@ -1091,6 +1126,10 @@ export const aiMcpEndpointServiceFactory = ({
         endpointId,
         expiry,
         redirectUri,
+        // Propagate the caller's real MFA state so oauthTokenExchange cannot
+        // accidentally (or maliciously) mint tokens with isMfaVerified: true.
+        isMfaVerified: Boolean(isMfaVerified),
+        mfaMethod,
         userInfo: {
           tokenId,
           orgId: permission.orgId,
@@ -1148,7 +1187,9 @@ export const aiMcpEndpointServiceFactory = ({
     );
     if (!tokenSession) throw new UnauthorizedError({ message: "User session not found" });
 
-    // Generate MCP access token
+    // Generate MCP access token. SECURITY: `isMfaVerified` must reflect the real MFA
+    // state captured at oauthFinalize time (see H-2 in the security review). It used to
+    // be hard-coded `true`, which let MCP OAuth bypass org/user MFA enforcement.
     const accessToken = cryptoModule.jwt().sign(
       {
         authMethod: oauthAuthorizeInfo.userInfo.authMethod,
@@ -1157,7 +1198,8 @@ export const aiMcpEndpointServiceFactory = ({
         tokenVersionId: tokenSession.id,
         accessVersion: tokenSession.accessVersion,
         organizationId: oauthAuthorizeInfo.userInfo.orgId,
-        isMfaVerified: true,
+        isMfaVerified: oauthAuthorizeInfo.isMfaVerified,
+        mfaMethod: oauthAuthorizeInfo.mfaMethod,
         mcp: {
           endpointId: oauthAuthorizeInfo.endpointId
         }

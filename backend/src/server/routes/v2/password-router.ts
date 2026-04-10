@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { getConfig } from "@app/lib/config/env";
 import { authRateLimit } from "@app/server/config/rateLimiter";
+import { UserPasswordPolicySchema } from "@app/server/lib/schemas";
 import { verifyAuth } from "@app/server/plugins/auth/verify-auth";
 import { validatePasswordResetAuthorization } from "@app/services/auth/auth-fns";
 import { ResetPasswordV2Type } from "@app/services/auth/auth-password-type";
@@ -17,7 +18,7 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
     schema: {
       operationId: "resetPassword",
       body: z.object({
-        newPassword: z.string().trim()
+        newPassword: UserPasswordPolicySchema
       })
     },
     handler: async (req) => {
@@ -36,8 +37,11 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
     schema: {
       operationId: "resetUserPassword",
       body: z.object({
+        // The old password is accepted with no length check — users may have pre-policy
+        // passwords shorter than the new minimum and still need to be able to verify
+        // themselves before setting a new, compliant one.
         oldPassword: z.string().trim(),
-        newPassword: z.string().trim()
+        newPassword: UserPasswordPolicySchema
       })
     },
     config: {

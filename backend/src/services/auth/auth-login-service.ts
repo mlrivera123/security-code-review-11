@@ -542,7 +542,10 @@ export const authLoginServiceFactory = ({
     authJwtToken = authJwtToken.replace("Bearer ", ""); // remove bearer from token
 
     // The decoded JWT token, which contains the auth method.
-    const decodedToken = crypto.jwt().verify(authJwtToken, cfg.AUTH_SECRET) as AuthModeJwtTokenPayload;
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(authJwtToken, cfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as AuthModeJwtTokenPayload;
     if (!decodedToken.authMethod) throw new UnauthorizedError({ name: "Auth method not found on existing token" });
 
     const user = await userDAL.findUserEncKeyByUserId(decodedToken.userId);
@@ -643,14 +646,17 @@ export const authLoginServiceFactory = ({
     const userMfaMethod = user.isMfaEnabled ? (user.selectedMfaMethod ?? MfaMethod.EMAIL) : undefined;
     const mfaMethod = orgMfaMethod ?? userMfaMethod;
 
-    if (shouldCheckMfa && (!decodedToken.isMfaVerified && decodedToken.mfaMethod !== mfaMethod)) {
+    if (shouldCheckMfa && !decodedToken.isMfaVerified && decodedToken.mfaMethod !== mfaMethod) {
       enforceUserLockStatus(Boolean(user.isLocked), user.temporaryLockDateEnd);
 
+      // Pin the required MFA method in the issued MFA JWT so /mfa/verify cannot be used
+      // to downgrade the factor at verify time (e.g. TOTP → email).
       const mfaToken = crypto.jwt().sign(
         {
           authMethod: decodedToken.authMethod,
           authTokenType: AuthTokenType.MFA_TOKEN,
-          userId: user.id
+          userId: user.id,
+          mfaMethod
         },
         cfg.AUTH_SECRET,
         {
@@ -804,11 +810,22 @@ export const authLoginServiceFactory = ({
 
   /*
    * Multi factor authentication re-send code, Get user id from token
-   * saved in frontend
+   * saved in frontend.
+   *
+   * SECURITY: Only sends an email MFA code if the caller's login session pinned
+   * email as the required MFA method. Previously this function would unconditionally
+   * send an email MFA code for any MFA session, which meant an attacker with a
+   * stolen password could silently create an email MFA token on the server for a
+   * user whose configured MFA method was TOTP/WebAuthn. Combined with a mailbox
+   * compromise or mail-forwarding rule this was a full MFA downgrade path.
    */
-  const resendMfaToken = async (userId: string) => {
+  const resendMfaToken = async (userId: string, pinnedMfaMethod?: MfaMethod) => {
     const user = await userDAL.findById(userId);
     if (!user || !user.email) return;
+    if (pinnedMfaMethod && pinnedMfaMethod !== MfaMethod.EMAIL) {
+      // The login session is pinned to a non-email factor; refuse to send a code.
+      return;
+    }
     enforceUserLockStatus(Boolean(user.isLocked), user.temporaryLockDateEnd);
     await sendUserMfaCode({
       userId: user.id,
@@ -879,7 +896,6 @@ export const authLoginServiceFactory = ({
     isRecoveryCode = false
   }: TVerifyMfaTokenDTO) => {
     const appCfg = getConfig();
-    const user = await userDAL.findById(userId);
 
     try {
       if (mfaMethod === MfaMethod.EMAIL) {
@@ -965,7 +981,10 @@ export const authLoginServiceFactory = ({
       throw err;
     }
 
-    const decodedToken = crypto.jwt().verify(mfaJwtToken, getConfig().AUTH_SECRET) as AuthModeMfaJwtTokenPayload;
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(mfaJwtToken, getConfig().AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as AuthModeMfaJwtTokenPayload;
 
     const userEnc = await userDAL.findUserEncKeyByUserId(userId);
     if (!userEnc) throw new Error("Failed to authenticate user");
@@ -1018,7 +1037,9 @@ export const authLoginServiceFactory = ({
   }: TOauthLoginDTO) => {
     const aliasType = authMethodToAliasType(authMethod);
 
-    // Step 1: Look up user by provider alias (stable, immutable ID)
+    // Step 1: Look up user by provider alias (stable, immutable ID).
+    // This is the only secure join, because externalId is controlled by the provider
+    // and not user-selectable.
     let user: TUsers | undefined;
     let isNewAlias = false;
     const existingAlias = await userAliasDAL.findOne({ externalId: providerUserId, aliasType });
@@ -1026,11 +1047,33 @@ export const authLoginServiceFactory = ({
       user = await userDAL.findById(existingAlias.userId);
     }
 
-    // Step 2: Fall back to email lookup for existing users without an alias yet
+    // Step 2: Fall back to email lookup for existing users without an alias yet.
+    //
+    // SECURITY: This is an account-takeover footgun. If an attacker can create an OAuth
+    // identity with a victim's email (e.g. via a self-hosted GitLab with unverified
+    // emails, or an OAuth provider that returns unverified emails), and the victim
+    // already has an email/password account in Infisical, the attacker would be
+    // silently linked to the victim's user. We therefore only allow the email fallback
+    // for users that have NOT yet completed signup (`isAccepted === false`). That
+    // matches the legitimate "you were invited; click the invite link and finish
+    // signing up with GitHub" flow. Fully-accepted users must explicitly link an OAuth
+    // identity through a separate authenticated flow (not implemented here), not via
+    // a silent email match during login.
     if (!user) {
       const usersByUsername = await userDAL.findUserByUsername(email);
-      user = usersByUsername?.length > 1 ? usersByUsername.find((el) => el.username === email) : usersByUsername?.[0];
-      if (user) {
+      const candidate =
+        usersByUsername?.length > 1 ? usersByUsername.find((el) => el.username === email) : usersByUsername?.[0];
+      if (candidate) {
+        if (candidate.isAccepted) {
+          throw new BadRequestError({
+            message:
+              "An Infisical account already exists for this email. Sign in with your existing method first, then link this SSO provider from your account settings.",
+            name: "Oauth 2 login"
+          });
+        }
+        // Pending-invite user: link is legitimate because the inviter put this email
+        // into Infisical as an out-of-band verification.
+        user = candidate;
         isNewAlias = true;
       }
     }
@@ -1342,12 +1385,14 @@ export const authLoginServiceFactory = ({
       const userMfaMethod = user.isMfaEnabled ? (user.selectedMfaMethod ?? MfaMethod.EMAIL) : undefined;
       const mfaMethod = orgMfaMethod ?? userMfaMethod;
 
+      // Pin the MFA method in the JWT so verify-time cannot be downgraded.
       const mfaToken = crypto.jwt().sign(
         {
           authMethod,
           authTokenType: AuthTokenType.MFA_TOKEN,
           userId: userEnc.userId,
-          organizationId
+          organizationId,
+          mfaMethod
         },
         appCfg.AUTH_SECRET,
         {

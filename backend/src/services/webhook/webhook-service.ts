@@ -86,6 +86,12 @@ export const webhookServiceFactory = ({
     return { ...webhook, projectId, environment: env };
   };
 
+  // SECURITY INVARIANT: `updateWebhook` MUST NOT mutate `encryptedUrl` without also
+  // rotating `encryptedPassKey` (the HMAC signing secret). If those two ever decouple,
+  // a malicious admin could redirect valid signed webhook payloads to an attacker
+  // host and replay them elsewhere. The DTO currently only exposes `isDisabled`, so
+  // this invariant is trivially held; any future change that accepts a URL update
+  // must also delete/rotate the passKey in the same transaction.
   const updateWebhook = async ({ actorId, actor, actorOrgId, actorAuthMethod, id, isDisabled }: TUpdateWebhookDTO) => {
     const webhook = await webhookDAL.findById(id);
     if (!webhook) throw new NotFoundError({ message: `Webhook with ID '${id}' not found` });

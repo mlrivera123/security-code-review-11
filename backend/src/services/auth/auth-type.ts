@@ -71,6 +71,11 @@ export type AuthModeMfaJwtTokenPayload = {
   authMethod: AuthMethod;
   userId: string;
   organizationId?: string;
+  // SECURITY: the MFA method the server decided on at login time (based on the user's
+  // configured method and any org-level enforcement). The client does not choose the
+  // method at verify time; the server pins it here so an attacker cannot downgrade
+  // TOTP/WebAuthn to email MFA by simply passing a different mfaMethod in the verify body.
+  mfaMethod?: MfaMethod;
 };
 
 export type AuthModeRefreshJwtTokenPayload = {

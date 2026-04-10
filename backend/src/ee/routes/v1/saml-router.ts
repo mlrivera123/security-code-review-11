@@ -73,6 +73,18 @@ export const registerSamlRouter = async (server: FastifyZodProvider) => {
             if (!ssoConfig || !ssoConfig.isActive)
               throw new BadRequestError({ message: "Failed to authenticate with SAML SSO" });
 
+            // SECURITY NOTE: the audience is shared across every SAML configuration on
+            // this instance. If two orgs trust the same IdP with the same issuer and
+            // the same signing certificate, an assertion issued for one could in
+            // principle be replayed against the other. In practice the per-config
+            // issuer/certificate pair validated by passport-saml differentiates orgs,
+            // so this is defense in depth rather than a direct exploit.
+            //
+            // A future migration should move the audience to a per-config value
+            // (`${SITE_URL}/api/v1/sso/saml2/<id>`) and document the required IdP
+            // "Audience URI" update, but that is a breaking change for existing SAML
+            // configurations and needs a deprecation window. Do NOT change this value
+            // without a migration path.
             const samlConfig: TSAMLConfig = {
               callbackUrl: `${appCfg.SITE_URL}/api/v1/sso/saml2/${ssoConfig.id}`,
               entryPoint: ssoConfig.entryPoint,

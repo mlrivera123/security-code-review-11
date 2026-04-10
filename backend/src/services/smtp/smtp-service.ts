@@ -168,6 +168,12 @@ export const smtpServiceFactory = (cfg: TSmtpConfig) => {
       throw new Error(`Email template ${template} not found`);
     }
 
+    // SECURITY: templates are React components rendered via @react-email/render. JSX
+    // string interpolation (`{foo}`) is HTML-escaped by React at render time, so raw
+    // username/name/etc. values are safe to interpolate into the email body. Any
+    // template that adds `dangerouslySetInnerHTML` must be reviewed for injection and
+    // should sanitize content with DOMPurify before passing it in. Do not call
+    // `render` on a string that contains untrusted content.
     const htmlToSend = await render(
       React.createElement(EmailTemplate, {
         ...substitutions,

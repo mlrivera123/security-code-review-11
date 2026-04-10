@@ -12,10 +12,24 @@ import {
   AuthTokenType
 } from "./auth-type";
 
+/**
+ * Decodes and validates a provider-auth token issued by SAML / OIDC / LDAP login flows.
+ *
+ * TRUST BOUNDARY: the `orgId` returned here is trusted as far as Infisical's own
+ * issuer (saml-config / oidc / ldap service) signing it. Downstream handlers that
+ * consume the orgId (e.g. `selectOrganization`, `oauth2TokenExchange`) MUST still
+ * independently re-verify that the calling user is an active member of that org
+ * before granting access; do not use the orgId from this token as a permission
+ * oracle. The provider-auth token only attests "this user authenticated via
+ * method X for org Y"; it does not grant access to Y's resources.
+ */
 export const validateProviderAuthToken = (providerToken: string, username?: string) => {
   if (!providerToken) throw new UnauthorizedError();
   const appCfg = getConfig();
-  const decodedToken = crypto.jwt().verify(providerToken, appCfg.AUTH_SECRET) as AuthModeProviderJwtTokenPayload;
+  // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+  const decodedToken = crypto.jwt().verify(providerToken, appCfg.AUTH_SECRET, {
+    algorithms: ["HS256"]
+  }) as AuthModeProviderJwtTokenPayload;
 
   if (decodedToken.authTokenType !== AuthTokenType.PROVIDER_TOKEN) throw new UnauthorizedError();
 
@@ -45,10 +59,17 @@ export const validateSignUpAuthorization = (token: string, userId: string, valid
     });
   }
 
-  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET) as AuthModeProviderSignUpTokenPayload;
+  // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET, {
+    algorithms: ["HS256"]
+  }) as AuthModeProviderSignUpTokenPayload;
   if (!validate) return decodedToken;
 
-  if (decodedToken.authTokenType === AuthTokenType.REFRESH_TOKEN) throw new UnauthorizedError();
+  // SECURITY: this function used to only reject REFRESH_TOKENs, meaning any other token
+  // type (ACCESS_TOKEN, MFA_TOKEN, PROVIDER_TOKEN, API_KEY, SCIM_TOKEN, etc.) would be
+  // accepted as a signup authorization token. Use an explicit allow-list instead —
+  // signup authorization should only accept SIGNUP_TOKENs.
+  if (decodedToken.authTokenType !== AuthTokenType.SIGNUP_TOKEN) throw new UnauthorizedError();
   if (decodedToken.userId !== userId) throw new UnauthorizedError();
 };
 
@@ -71,7 +92,10 @@ export const validatePasswordResetAuthorization = (token?: string) => {
     });
   }
 
-  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET) as AuthModeProviderSignUpTokenPayload;
+  // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET, {
+    algorithms: ["HS256"]
+  }) as AuthModeProviderSignUpTokenPayload;
 
   if (decodedToken.authTokenType !== AuthTokenType.SIGNUP_TOKEN) {
     throw new UnauthorizedError({

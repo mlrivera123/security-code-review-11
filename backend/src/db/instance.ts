@@ -1,3 +1,5 @@
+import nodeCrypto from "node:crypto";
+
 import knex, { Knex } from "knex";
 
 const parseSslConfig = (dbConnectionUri: string, dbRootCert?: string) => {
@@ -52,7 +54,11 @@ export const initDbConnection = ({
   knex.QueryBuilder.extend("replicaNode", () => {
     if (!readReplicaDbs.length) return db;
 
-    const selectedReplica = readReplicaDbs[Math.floor(Math.random() * readReplicaDbs.length)];
+    // crypto.randomInt instead of Math.floor(Math.random() * …) — see L-12 in the
+    // security review. Load-balancing doesn't require cryptographic randomness, but
+    // keeping the codebase free of Math.random() calls prevents future copy-paste
+    // into security-sensitive contexts like token generation.
+    const selectedReplica = readReplicaDbs[nodeCrypto.randomInt(readReplicaDbs.length)];
     return selectedReplica;
   });
 

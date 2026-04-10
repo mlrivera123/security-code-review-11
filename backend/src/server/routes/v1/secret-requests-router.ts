@@ -127,7 +127,7 @@ export const registerSecretRequestsRouter = async (server: FastifyZodProvider) =
         id: z.string()
       }),
       body: z.object({
-        secretValue: z.string()
+        secretValue: z.string().max(10_000)
       }),
       response: {
         200: z.object({
@@ -140,15 +140,39 @@ export const registerSecretRequestsRouter = async (server: FastifyZodProvider) =
         })
       }
     },
+    // SECURITY: this endpoint was historically fully unauthenticated, which meant any
+    // attacker who observed a secret-request URL (via email forwarding, proxy logs, screen
+    // sharing, etc.) could race to POST garbage as the "value", permanently blocking the
+    // legitimate respondent because the service rejects re-submission after a value is set.
+    // We now require the caller to be authenticated as an Infisical user (any org), which
+    // is the minimum needed to (a) get an auditable identity on every write, and (b)
+    // prevent fully-anonymous denial of service. Respondents outside of the org can still
+    // fulfil anonymous (accessType=Anyone) requests by signing up for a free account.
+    onRequest: verifyAuth([AuthMode.JWT, AuthMode.IDENTITY_ACCESS_TOKEN], { requireOrg: false }),
     handler: async (req) => {
       const secretRequest = await req.server.services.secretSharing.setSecretRequestValue({
         id: req.params.id,
-        actorOrgId: req.permission?.orgId,
-        actor: req.permission?.type,
-        actorId: req.permission?.id,
-        actorAuthMethod: req.permission?.authMethod,
+        actorOrgId: req.permission.orgId,
+        actor: req.permission.type,
+        actorId: req.permission.id,
+        actorAuthMethod: req.permission.authMethod,
         secretValue: req.body.secretValue
       });
+
+      if (secretRequest?.orgId) {
+        await server.services.auditLog.createAuditLog({
+          ...req.auditLogInfo,
+          orgId: secretRequest.orgId,
+          event: {
+            type: EventType.SET_SECRET_REQUEST_VALUE,
+            metadata: {
+              id: req.params.id,
+              name: secretRequest.name || undefined,
+              accessType: secretRequest.accessType
+            }
+          }
+        });
+      }
 
       return { secretRequest };
     }

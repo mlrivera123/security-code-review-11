@@ -85,7 +85,10 @@ export const assumePrivilegeServiceFactory = ({
     tokenVersionId
   ) => {
     const appCfg = getConfig();
-    const decodedToken = crypto.jwt().verify(token, appCfg.AUTH_SECRET) as {
+    // SECURITY: pin to HS256. See L-2 note in auth-token-service.ts.
+    const decodedToken = crypto.jwt().verify(token, appCfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as {
       tokenVersionId: string;
       projectId: string;
       requesterId: string;

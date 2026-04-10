@@ -1,5 +1,6 @@
 import { Octokit } from "@octokit/rest";
 import { execFile } from "child_process";
+import { randomBytes } from "crypto";
 import { mkdir, readFile, rm, writeFile } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -9,10 +10,17 @@ import { SecretMatch } from "./secret-scanning-queue-types";
 export function createTempFolder(): Promise<string> {
   return new Promise((resolve, reject) => {
     const tempDir = tmpdir();
-    const tempFolderName = Math.random().toString(36).substring(2);
+    // SECURITY: use crypto.randomBytes for the temp folder name. Previously this
+    // used `Math.random().toString(36).substring(2)` which generates ~11 chars of
+    // non-cryptographic entropy from V8's xorshift128+ PRNG. A local attacker who
+    // can observe any other Math.random() output could predict future values and
+    // pre-create a symlink at the expected tempFolderPath before mkdir runs, causing
+    // `runInfisicalScan` to clone a repository into an attacker-controlled location.
+    const tempFolderName = randomBytes(16).toString("hex");
     const tempFolderPath = join(tempDir, tempFolderName);
 
-    mkdir(tempFolderPath, (err) => {
+    // `mode: 0o700` so only the current user can read/write/enter the folder.
+    mkdir(tempFolderPath, { mode: 0o700 }, (err) => {
       if (err) {
         reject(err);
       } else {

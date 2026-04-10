@@ -140,7 +140,14 @@ export const identityJwtAuthServiceFactory = ({
         const jwtSigningKey = await client.getSigningKey(kid);
 
         try {
-          tokenData = crypto.jwt().verify(jwtValue, jwtSigningKey.getPublicKey()) as Record<string, string>;
+          // SECURITY: pin to asymmetric algorithms only. Without an explicit
+          // `algorithms` allow-list, an attacker who knows the admin-configured public
+          // key (which is, by definition, public for RSA/ECDSA) can forge a JWT
+          // signed with HS256 using that public key material as the HMAC secret. This
+          // is the classic jsonwebtoken algorithm-confusion bug. See CVE-2022-23529.
+          tokenData = crypto.jwt().verify(jwtValue, jwtSigningKey.getPublicKey(), {
+            algorithms: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"]
+          }) as Record<string, string>;
         } catch (error) {
           if (error instanceof jwt.JsonWebTokenError) {
             throw new UnauthorizedError({
@@ -165,7 +172,13 @@ export const identityJwtAuthServiceFactory = ({
         let isMatchAnyKey = false;
         for (const publicKey of decryptedPublicKeys) {
           try {
-            tokenData = crypto.jwt().verify(jwtValue, publicKey) as Record<string, string>;
+            // SECURITY: pin to asymmetric algorithms only. Admins configure these as
+            // "public keys" (RSA/ECDSA PEM strings); without pinning, an attacker who
+            // guesses or already knows the public key material can mint a JWT signed
+            // with HS256 using the PEM as the shared secret and have it accepted here.
+            tokenData = crypto.jwt().verify(jwtValue, publicKey, {
+              algorithms: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"]
+            }) as Record<string, string>;
             isMatchAnyKey = true;
           } catch (error) {
             if (error instanceof jwt.JsonWebTokenError) {

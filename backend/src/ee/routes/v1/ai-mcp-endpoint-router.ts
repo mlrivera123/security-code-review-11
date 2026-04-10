@@ -720,7 +720,12 @@ export const registerAiMcpEndpointRouter = async (server: FastifyZodProvider) =>
         expiry: req.body.expireIn,
         permission: req.permission,
         userAgent: req.auditLogInfo.userAgent || "",
-        userIp: req.auditLogInfo.ipAddress || ""
+        userIp: req.auditLogInfo.ipAddress || "",
+        // SECURITY: propagate the caller's real MFA state so the eventual access token
+        // issued by oauthTokenExchange does not hard-code `isMfaVerified: true` and
+        // allow an MCP OAuth flow to be used as a MFA bypass.
+        isMfaVerified: req.auth.authMode === AuthMode.JWT ? req.auth.isMfaVerified === true : false,
+        mfaMethod: req.auth.authMode === AuthMode.JWT ? req.auth.token.mfaMethod : undefined
       });
 
       await server.services.auditLog.createAuditLog({

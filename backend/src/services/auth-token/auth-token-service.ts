@@ -26,8 +26,13 @@ export const getTokenConfig = (tokenType: TokenType) => {
   // type [type]
   switch (tokenType) {
     case TokenType.TOKEN_EMAIL_CONFIRMATION: {
-      // generate random 5-digit code
-      const token = String(crypto.randomInt(10 ** 4, 10 ** 5 - 1));
+      // Generate a cryptographically-secure random 6-digit code. This used to be a 5-digit
+      // code (~16.6 bits of entropy) which put signup email confirmation brute force within
+      // reach of an attacker capable of opening many concurrent flows. Also note that
+      // randomInt's upper bound is exclusive, so (10**5 - 1) was off-by-one — max value was
+      // 99998. 6 digits = ~19.9 bits entropy; combined with triesLeft=1 and bcrypt hashing
+      // this is adequate.
+      const token = String(crypto.randomInt(10 ** 5, 10 ** 6));
       const expiresAt = new Date(new Date().getTime() + 86400000);
       return { token, expiresAt };
     }
@@ -45,8 +50,11 @@ export const getTokenConfig = (tokenType: TokenType) => {
       return { token, triesLeft, expiresAt };
     }
     case TokenType.TOKEN_EMAIL_MFA: {
-      // generate random 6-digit code
-      const token = String(Math.floor(Math.random() * 900000) + 100000);
+      // generate a cryptographically-secure random 6-digit code. Previously this used
+      // `Math.floor(Math.random() * ...)`, which is a non-cryptographic PRNG (xorshift128+
+      // in V8). Every other OTP type in this file already uses crypto.randomInt; this was
+      // the last holdout.
+      const token = String(crypto.randomInt(10 ** 5, 10 ** 6));
       const triesLeft = 3;
       const expiresAt = new Date(new Date().getTime() + 3600000);
       return { token, triesLeft, expiresAt };
@@ -182,9 +190,22 @@ export const tokenServiceFactory = ({ tokenDAL, userDAL, orgDAL }: TAuthTokenSer
         message: "Failed to find refresh token"
       });
 
-    const decodedToken = crypto.jwt().verify(refreshToken, appCfg.AUTH_SECRET) as AuthModeRefreshJwtTokenPayload;
+    // SECURITY: explicitly pin to HS256. All Infisical-issued JWTs are HS256 (the
+    // symmetric HMAC default of jsonwebtoken when a string secret is passed to sign).
+    // Passing `algorithms` here is defense-in-depth against a future algorithm-
+    // confusion attack where an attacker crafts a token with `alg: none` or some
+    // asymmetric algorithm the library might accept.
+    const decodedToken = crypto.jwt().verify(refreshToken, appCfg.AUTH_SECRET, {
+      algorithms: ["HS256"]
+    }) as AuthModeRefreshJwtTokenPayload;
 
-    if (decodedToken.authTokenType !== AuthTokenType.ACCESS_TOKEN)
+    // SECURITY: this check used to be `!== ACCESS_TOKEN`, which is a token-type confused
+    // deputy. The `jid` cookie is always set to a REFRESH_TOKEN at login, but with the
+    // inverted check any real refresh token was rejected (breaking session refresh) and
+    // any stolen access token could be presented here to mint brand-new access tokens —
+    // i.e. a leaked access token could be trivially extended indefinitely. We now require
+    // the token to actually be a REFRESH_TOKEN.
+    if (decodedToken.authTokenType !== AuthTokenType.REFRESH_TOKEN)
       throw new UnauthorizedError({
         message: "The token provided is not a refresh token",
         name: "InvalidToken"

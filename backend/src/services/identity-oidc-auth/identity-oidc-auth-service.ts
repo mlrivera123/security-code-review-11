@@ -198,8 +198,12 @@ export const identityOidcAuthServiceFactory = ({
         }
 
         try {
+          // SECURITY: pin to asymmetric algorithms. OIDC providers sign with RS256/ES256
+          // etc.; without `algorithms`, an attacker who knows the JWKS public key could
+          // forge an HS256 token using the public key material as the HMAC secret.
           tokenData = crypto.jwt().verify(oidcJwt, oidcSigningKey.getPublicKey(), {
-            issuer: identityOidcAuth.boundIssuer
+            issuer: identityOidcAuth.boundIssuer,
+            algorithms: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"]
           }) as Record<string, string>;
         } catch (error) {
           if (error instanceof jwt.JsonWebTokenError) {
@@ -268,8 +272,10 @@ export const identityOidcAuthServiceFactory = ({
         // Try each signing key until one works
         for (const signingKey of allSigningKeys) {
           try {
+            // SECURITY: pin to asymmetric algorithms. See note above.
             tokenData = crypto.jwt().verify(oidcJwt, signingKey.getPublicKey(), {
-              issuer: identityOidcAuth.boundIssuer
+              issuer: identityOidcAuth.boundIssuer,
+              algorithms: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"]
             }) as Record<string, string>;
             verified = true;
             break;

@@ -65,6 +65,17 @@ ipv6RangeLists.reserved.addSubnet("2002::", 16, "ipv6");
 ipv6RangeLists.reserved.addSubnet("64:ff9b::", 96, "ipv6");
 // Local-use NAT64 prefix (64:ff9b:1::/48) — RFC 8215
 ipv6RangeLists.reserved.addSubnet("64:ff9b:1::", 48, "ipv6");
+// Teredo tunnelling (2001::/32) — relays IPv6 over IPv4 UDP; can be used to reach
+// otherwise-unreachable dual-stacked hosts, and SSRF target selection becomes
+// IPv4-behind-NAT instead of being visible in the upfront resolution.
+ipv6RangeLists.reserved.addSubnet("2001::", 32, "ipv6");
+// IETF protocol assignments (2001::/23) — RFC 2928; superset of 2001:db8::/32
+// documentation, Teredo, etc. Many special-use IPv6 blocks sit inside this prefix.
+ipv6RangeLists.reserved.addSubnet("2001::", 23, "ipv6");
+// ORCHID v2 (2001:20::/28) — non-routable overlay identifiers, RFC 7343
+ipv6RangeLists.reserved.addSubnet("2001:20::", 28, "ipv6");
+// IPv4/IPv6 Translation (2001:0000::/32) — RFC 6052 (deprecated Teredo alias)
+ipv6RangeLists.reserved.addSubnet("2001::", 32, "ipv6");
 
 /**
  * Checks if an IP address (IPv4 or IPv6) is private or public

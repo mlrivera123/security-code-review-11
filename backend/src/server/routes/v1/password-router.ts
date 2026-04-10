@@ -3,6 +3,7 @@ import { z } from "zod";
 import { BackupPrivateKeySchema } from "@app/db/schemas";
 import { getConfig } from "@app/lib/config/env";
 import { authRateLimit, smtpRateLimit } from "@app/server/config/rateLimiter";
+import { UserPasswordPolicySchema } from "@app/server/lib/schemas";
 import { verifyAuth } from "@app/server/plugins/auth/verify-auth";
 import { validateSignUpAuthorization } from "@app/services/auth/auth-fns";
 import { ActorType, AuthMode } from "@app/services/auth/auth-type";
@@ -49,7 +50,7 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
         encryptedPrivateKeyTag: z.string().trim(),
         salt: z.string().trim(),
         verifier: z.string().trim(),
-        password: z.string().trim()
+        password: UserPasswordPolicySchema
       }),
       response: {
         200: z.object({
@@ -103,7 +104,7 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
     schema: {
       operationId: "setupPassword",
       body: z.object({
-        password: z.string().trim(),
+        password: UserPasswordPolicySchema,
         token: z.string().trim()
       }),
       response: {

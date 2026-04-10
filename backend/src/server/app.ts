@@ -107,19 +107,38 @@ export const main = async ({
 
     await server.register(fastifyEtag);
 
-    // Dynamic CORS: MCP OAuth routes need permissive CORS for browser-based flows (MCP Inspector)
+    // Dynamic CORS: MCP OAuth routes need permissive CORS for browser-based flows (MCP Inspector).
+    //
+    // We must match only on the pathname (not req.url, which contains the query string). Using
+    // substring .includes() on req.url would let a caller opt any arbitrary route into the
+    // permissive MCP CORS policy by appending something like `?_=/ai/mcp/endpoints/.../oauth/`.
+    //
+    // The permitted MCP OAuth paths are:
+    //   * /.well-known/oauth-protected-resource/api/v1/ai/mcp/endpoints/:endpointId/connect
+    //   * /.well-known/oauth-authorization-server...
+    //   * /mcp-endpoints/...
+    //   * /api/v1/ai/mcp/endpoints/:endpointId/oauth/{register,authorize,finalize,token}
+    //   * /api/v1/ai/mcp/endpoints/:endpointId/servers/:serverId/oauth/initiate
+    const mcpOAuthPathnameRegex =
+      /^\/api\/v1\/ai\/mcp\/endpoints\/[^/]+\/(?:oauth\/(?:register|authorize|finalize|token)|servers\/[^/]+\/oauth\/initiate)\/?$/;
+    const isMcpOAuthPathname = (pathname: string): boolean => {
+      if (pathname.startsWith("/.well-known/oauth-protected-resource")) return true;
+      if (pathname.startsWith("/.well-known/oauth-authorization-server")) return true;
+      if (pathname.startsWith("/mcp-endpoints/")) return true;
+      return mcpOAuthPathnameRegex.test(pathname);
+    };
+
     await server.register(
       cors,
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       (_instance: FastifyInstance) =>
         (req: FastifyRequest, callback: (err: Error | null, options: FastifyCorsOptions) => void) => {
-          const isMcpOAuthRoute =
-            req.url.startsWith("/.well-known/oauth-protected-resource") ||
-            req.url.startsWith("/.well-known/oauth-authorization-server") ||
-            req.url.startsWith("/mcp-endpoints/") ||
-            (req.url.includes("/ai/mcp/endpoints/") && req.url.includes("/oauth/"));
+          // Extract pathname only (drop query string) before matching. Query strings are attacker
+          // controlled and must never be used in auth/CORS decisions.
+          const queryStart = req.url.indexOf("?");
+          const pathname = queryStart === -1 ? req.url : req.url.slice(0, queryStart);
 
-          if (isMcpOAuthRoute) {
+          if (isMcpOAuthPathname(pathname)) {
             callback(null, { origin: true, credentials: false });
             return;
           }
@@ -155,7 +174,14 @@ export const main = async ({
     await server.register(fastifyErrHandler);
 
     // Rate limiters and security headers
-    if (appCfg.isProductionMode && appCfg.isCloud) {
+    //
+    // SECURITY: previously the global rate limiter was ONLY registered for Infisical
+    // Cloud (`isCloud`), meaning self-hosted instances had no cross-route brute-force
+    // protection at all — per-route limits only applied sporadically. That left
+    // self-hosted password/MFA endpoints wide open to credential stuffing. We now
+    // register the global limiter in production regardless of cloud/self-hosted mode.
+    // Development mode stays unlimited to keep the dev loop fast.
+    if (appCfg.isProductionMode) {
       await server.register<FastifyRateLimitOptions>(ratelimiter, globalRateLimiterCfg());
     }
 

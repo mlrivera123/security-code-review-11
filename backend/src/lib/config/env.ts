@@ -89,6 +89,11 @@ const envSchema = z
       .enum(["true", "false"])
       .default("false")
       .transform((el) => el === "true"),
+    // The Fastify bind host. Default is `localhost` so a fresh install is never
+    // accidentally reachable from the internet; containers / orchestrators that need
+    // the server to listen on all interfaces should set `HOST=0.0.0.0` explicitly.
+    // NEVER change this default to `0.0.0.0` — that would immediately expose the
+    // unauthenticated `/api/v1/admin/bootstrap` endpoint (see C-1) on fresh installs.
     HOST: zpStr(z.string().default("localhost")),
     DB_CONNECTION_URI: zpStr(z.string().describe("Postgres database connection string")).default(
       `postgresql://${process.env.DB_USER}:${process.env.DB_PASSWORD}@${process.env.DB_HOST}:${process.env.DB_PORT}/${process.env.DB_NAME}`
@@ -201,13 +206,39 @@ const envSchema = z
     SMTP_CUSTOM_CA_CERT: zpStr(
       z.string().optional().describe("Base64 encoded custom CA certificate PEM(s) for the SMTP server")
     ),
-    COOKIE_SECRET_SIGN_KEY: z
-      .string()
-      .min(32)
-      .default("#5VihU%rbXHcHwWwCot5L3vyPsx$7dWYw^iGk!EJg2bC*f$PD$%KCqx^R@#^LSEf"),
+    // SECURITY: no committed default. Previously this schema had a hard-coded fallback
+    // key ("#5VihU%...LSEf") checked into the repo, meaning any instance that forgot to
+    // set the env var shipped with the same globally-known cookie signing secret. That
+    // key is used by `@fastify/cookie`, the SAML/OIDC session cookies, and the aod
+    // cookie — forging any of them on instances that rely on the default is trivial
+    // for anyone with access to the repo.
+    //
+    // The string stays a required field in the parsed type so downstream code still
+    // sees `string` (not `string | undefined`). `initEnvConfig` below runs before the
+    // schema is read and, in dev/test only, fills in a random ephemeral value if the
+    // env var is absent. In production a missing value is a fatal startup error.
+    COOKIE_SECRET_SIGN_KEY: zpStr(z.string().min(32)),
 
-    // Ensure that the SITE_URL never ends with a trailing slash
-    SITE_URL: zpStr(z.string().transform((val) => (val ? removeTrailingSlash(val) : val))).optional(),
+    // SITE_URL is interpolated into emails, redirect URLs, OAuth state, SAML issuer,
+    // etc. It must be a well-formed absolute URL with an http:// or https:// scheme
+    // (no data:/javascript:/file:). Trailing slash is stripped so downstream callers
+    // don't produce double slashes.
+    SITE_URL: zpStr(
+      z
+        .string()
+        .refine(
+          (val) => {
+            try {
+              const parsed = new URL(val);
+              return parsed.protocol === "http:" || parsed.protocol === "https:";
+            } catch {
+              return false;
+            }
+          },
+          { message: "SITE_URL must be a valid absolute http:// or https:// URL" }
+        )
+        .transform((val) => removeTrailingSlash(val))
+    ).optional(),
     // Telemetry
     TELEMETRY_ENABLED: zodStrBool.default("true"),
     POSTHOG_HOST: zpStr(z.string().optional().default("https://app.posthog.com")),
@@ -332,7 +363,26 @@ const envSchema = z
     ),
     PARAMS_FOLDER_SECRET_DETECTION_ENTROPY: z.coerce.number().optional().default(3.7),
 
-    INFISICAL_PRIMARY_INSTANCE_URL: zpStr(z.string().optional()),
+    // Primary instance URL used for forwarding writes from a secondary instance. Must be
+    // a well-formed absolute http(s) URL; we strip the trailing slash so downstream URL
+    // concatenation doesn't produce double slashes that might confuse Fastify routing.
+    INFISICAL_PRIMARY_INSTANCE_URL: zpStr(
+      z
+        .string()
+        .refine(
+          (val) => {
+            try {
+              const parsed = new URL(val);
+              return parsed.protocol === "http:" || parsed.protocol === "https:";
+            } catch {
+              return false;
+            }
+          },
+          { message: "INFISICAL_PRIMARY_INSTANCE_URL must be a valid absolute http:// or https:// URL" }
+        )
+        .transform((val) => removeTrailingSlash(val))
+        .optional()
+    ),
 
     // HSM
     HSM_LIB_PATH: zpStr(z.string().optional()),
@@ -455,6 +505,17 @@ const envSchema = z
     /* OracleDB ----------------------------------------------------------------------------- */
     TNS_ADMIN: zpStr(z.string().optional()),
 
+    /* Bootstrap ---------------------------------------------------------------------------- */
+    // A pre-shared secret required by POST /api/v1/admin/bootstrap. When set, callers must
+    // present this exact value in the `x-infisical-bootstrap-secret` header to create the
+    // initial super-admin + instance-admin identity token. When unset, the endpoint only
+    // works once (as long as `serverCfg.initialized` is false) and logs a prominent warning
+    // at startup.
+    INFISICAL_BOOTSTRAP_SECRET: zpStr(z.string().optional()),
+    // Optional comma-separated list of IPv4 CIDRs that are allowed to call /bootstrap. If
+    // unset and the bootstrap secret is also unset, the endpoint is reachable from anywhere.
+    INFISICAL_BOOTSTRAP_ALLOWED_CIDRS: zpStr(z.string().optional()),
+
     /* INTERNAL ----------------------------------------------------------------------------- */
     INTERNAL_REGION: zpStr(z.enum(["us", "eu"]).optional())
   })
@@ -554,6 +615,26 @@ export const initEnvConfig = async (
   superAdminDAL?: TSuperAdminDALFactory,
   logger?: CustomLogger
 ) => {
+  // SECURITY: COOKIE_SECRET_SIGN_KEY must be set in production. Previously this had a
+  // hard-coded committed default, meaning any instance without the env var shipped with
+  // a globally-known cookie signing secret. In production we now refuse to start.
+  // In dev/test we generate an ephemeral random key BEFORE running zod so the required
+  // `.min(32)` check passes — this keeps the dev loop smooth but the key is not
+  // persistent across restarts, which is the correct dev-time UX.
+  if (!process.env.COOKIE_SECRET_SIGN_KEY) {
+    const isProductionMode = process.env.NODE_ENV === "production" || IS_PACKAGED;
+    if (isProductionMode) {
+      (logger ?? console).error(
+        "COOKIE_SECRET_SIGN_KEY is not set. This value is used to sign session cookies used by SAML/OIDC SSO flows; running without it in production is a security risk. Set COOKIE_SECRET_SIGN_KEY to a 32+ character random string and restart."
+      );
+      process.exit(-1);
+    }
+    process.env.COOKIE_SECRET_SIGN_KEY = crypto.randomBytes(48).toString("base64");
+    (logger ?? console).warn(
+      "COOKIE_SECRET_SIGN_KEY is not set; generated an ephemeral value for this dev session. Set COOKIE_SECRET_SIGN_KEY in .env to persist sessions across restarts."
+    );
+  }
+
   const parsedEnv = envSchema.safeParse(process.env);
   if (!parsedEnv.success) {
     (logger ?? console).error("Invalid environment variables. Check the error below");

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Control, Controller, useForm, useWatch } from "react-hook-form";
 import {
   faChevronRight,
+  faCircleCheck,
   faExclamationTriangle,
   faMagnifyingGlass
 } from "@fortawesome/free-solid-svg-icons";
@@ -26,6 +27,7 @@ export const GroupContainer = ({
     fields: {
       key: string;
       value: string;
+      hasOverrideValue: boolean;
       hasEnvEntry: boolean;
       description?: string;
     }[];
@@ -77,6 +79,14 @@ export const GroupContainer = ({
               </div>
 
               <div className="flex grow items-center justify-end gap-2">
+                {field.hasOverrideValue && (
+                  <Tooltip
+                    content="An override value is currently set. For security, the backend never returns the plaintext value — submit a new value to replace it."
+                    className="text-center"
+                  >
+                    <FontAwesomeIcon icon={faCircleCheck} className="text-green-500" />
+                  </Tooltip>
+                )}
                 {field.hasEnvEntry && (
                   <Tooltip
                     content="Setting this value will override an existing environment variable"
@@ -98,6 +108,9 @@ export const GroupContainer = ({
                       <SecretInput
                         {...formGenField}
                         autoComplete="off"
+                        placeholder={
+                          field.hasOverrideValue ? "•••••••• (set, enter to replace)" : ""
+                        }
                         containerClassName="text-bunker-300 hover:border-mineshaft-400 border border-mineshaft-600 bg-bunker-600 px-2 py-1.5"
                       />
                     </FormControl>

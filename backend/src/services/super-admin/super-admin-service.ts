@@ -1,3 +1,5 @@
+import { BlockList } from "node:net";
+
 import { CronJob } from "cron";
 
 import {
@@ -19,7 +21,7 @@ import {
   validateOverrides
 } from "@app/lib/config/env";
 import { crypto } from "@app/lib/crypto/cryptography";
-import { BadRequestError, NotFoundError } from "@app/lib/errors";
+import { BadRequestError, ForbiddenRequestError, NotFoundError } from "@app/lib/errors";
 import { logger } from "@app/lib/logger";
 import { OrgServiceActor } from "@app/lib/types";
 import { isDisposableEmail } from "@app/lib/validator";
@@ -190,6 +192,19 @@ export const superAdminServiceFactory = ({
       });
       return newCfg;
     });
+
+    // Loud warning if the instance is not yet bootstrapped AND no bootstrap secret is set.
+    // This is a race between the operator and any attacker who can reach this server.
+    const appCfg = getConfig();
+    if (!serverCfg?.initialized && !appCfg.INFISICAL_BOOTSTRAP_SECRET) {
+      logger.warn(
+        "[bootstrap] Instance is not initialized and INFISICAL_BOOTSTRAP_SECRET is not set. " +
+          "The POST /api/v1/admin/bootstrap endpoint is reachable by anyone who can send HTTP " +
+          "to this server. Set INFISICAL_BOOTSTRAP_SECRET and INFISICAL_BOOTSTRAP_ALLOWED_CIDRS " +
+          "to prevent takeover by race, and complete setup immediately."
+      );
+    }
+
     return serverCfg;
   };
 
@@ -279,17 +294,30 @@ export const superAdminServiceFactory = ({
     const overrides = await getEnvOverrides();
     const ogConfig = getOriginalConfig();
 
+    // SECURITY: do not return the plaintext override values. The overridable keys are all
+    // sensitive credentials (OAuth client secrets, AWS access keys, GCP creds, etc.) and
+    // returning them over the network means any compromise of a super-admin JWT lets the
+    // attacker exfiltrate the entire instance's integration credentials with a single
+    // GET request. The UI only needs to know whether an override is set; to update a
+    // value, the admin resubmits it via PATCH /api/v1/admin/config.
     return Object.fromEntries(
       Object.entries(overwriteSchema).map(([groupKey, groupDef]) => [
         groupKey,
         {
           name: groupDef.name,
-          fields: groupDef.fields.map(({ key, description }) => ({
-            key,
-            description,
-            value: overrides[key] || "",
-            hasEnvEntry: !!(ogConfig as unknown as Record<string, string | undefined>)[key]
-          }))
+          fields: groupDef.fields.map(({ key, description }) => {
+            const overrideValue = overrides[key];
+            const hasOverrideValue = typeof overrideValue === "string" && overrideValue.length > 0;
+            return {
+              key,
+              description,
+              // Kept for backwards compat with the existing response schema but intentionally
+              // always empty. Use `hasOverrideValue` instead.
+              value: "",
+              hasOverrideValue,
+              hasEnvEntry: !!(ogConfig as unknown as Record<string, string | undefined>)[key]
+            };
+          })
         }
       ])
     );
@@ -300,6 +328,38 @@ export const superAdminServiceFactory = ({
 
     overrideEnvConfig(config);
   };
+
+  // Fields on the SuperAdmin row that must NEVER be writable through the public
+  // `PATCH /api/v1/admin/config` endpoint. These are security-critical toggles that
+  // control the trust boundary of the instance and must only be changed through dedicated,
+  // purpose-built routes (e.g. the /bootstrap flow, deleteIdentitySuperAdminAccess, etc.).
+  //
+  // Historical issue: `updateServerCfg` used to accept an unrestricted `TSuperAdminUpdate`
+  // and spread `req.body` directly into the DB update, letting a compromised super-admin
+  // toggle `initialized` back to false and then exploit the unauthenticated `/bootstrap`
+  // endpoint, or silently add their own identity to `adminIdentityIds`.
+  const RESTRICTED_ADMIN_CFG_FIELDS = new Set<string>([
+    "initialized",
+    "adminIdentityIds",
+    "instanceId",
+    "id",
+    "createdAt",
+    "updatedAt",
+    "fipsEnabled",
+    // Encrypted columns must only be written via their plaintext-setting counterparts
+    // (slackClientId, gitHubAppConnectionClientId, etc.) which encrypt-in-place below.
+    "encryptedSlackClientId",
+    "encryptedSlackClientSecret",
+    "encryptedMicrosoftTeamsAppId",
+    "encryptedMicrosoftTeamsClientSecret",
+    "encryptedMicrosoftTeamsBotId",
+    "encryptedGitHubAppConnectionClientId",
+    "encryptedGitHubAppConnectionClientSecret",
+    "encryptedGitHubAppConnectionSlug",
+    "encryptedGitHubAppConnectionId",
+    "encryptedGitHubAppConnectionPrivateKey",
+    "encryptedEnvOverrides"
+  ]);
 
   const updateServerCfg = async (
     data: TSuperAdminUpdate & {
@@ -315,9 +375,34 @@ export const superAdminServiceFactory = ({
       gitHubAppConnectionPrivateKey?: string;
       envOverrides?: Record<string, string>;
     },
-    userId: string
+    userId: string,
+    opts?: { source?: "internal" | "adminRoute" }
   ) => {
-    const updatedData = data;
+    // When called from the public admin route (PATCH /api/v1/admin/config), strip any
+    // restricted fields defensively. The zod schema on the route already omits these
+    // fields, but a defense-in-depth strip here prevents future schema regressions from
+    // accidentally re-introducing the write path. We allocate a new object here rather
+    // than mutating `data` so the caller's object is left intact.
+    let sanitizedInput: typeof data = data;
+    if (opts?.source === "adminRoute") {
+      const stripped: string[] = [];
+      sanitizedInput = Object.fromEntries(
+        Object.entries(data).filter(([field]) => {
+          if (RESTRICTED_ADMIN_CFG_FIELDS.has(field)) {
+            stripped.push(field);
+            return false;
+          }
+          return true;
+        })
+      ) as typeof data;
+      if (stripped.length > 0) {
+        logger.warn(
+          `updateServerCfg: stripped restricted fields [fields=${stripped.join(",")}] [source=adminRoute] [userId=${userId}]`
+        );
+      }
+    }
+
+    const updatedData: typeof data = { ...sanitizedInput };
 
     if (data.enabledLoginMethods) {
       const superAdminUser = await userDAL.findById(userId);
@@ -542,9 +627,72 @@ export const superAdminServiceFactory = ({
     return { token, user: userInfo, organization };
   };
 
-  const bootstrapInstance = async ({ email, password, organizationName }: TAdminBootstrapInstanceDTO) => {
+  const bootstrapInstance = async ({
+    email,
+    password,
+    organizationName,
+    bootstrapSecret,
+    callerIp
+  }: TAdminBootstrapInstanceDTO) => {
     const appCfg = getConfig();
     const sanitizedEmail = email.trim().toLowerCase();
+
+    // Defense in depth: even though /bootstrap is only supposed to succeed once
+    // (enforced by the `initialized` check below), we layer a pre-shared secret +
+    // optional CIDR allow-list on top so that (a) a fresh-install race cannot be won
+    // by attackers, and (b) any accidental or malicious reset of the `initialized`
+    // flag cannot be exploited without also knowing the bootstrap secret.
+    if (appCfg.INFISICAL_BOOTSTRAP_SECRET) {
+      if (!bootstrapSecret) {
+        throw new ForbiddenRequestError({
+          message: "Bootstrap secret required: provide it via the x-infisical-bootstrap-secret header"
+        });
+      }
+      const expected = Buffer.from(appCfg.INFISICAL_BOOTSTRAP_SECRET, "utf8");
+      const received = Buffer.from(bootstrapSecret, "utf8");
+      // Use a timing-safe comparison. timingSafeEqual requires equal-length buffers, so
+      // pad the shorter one with zeros and compare both length + content.
+      const maxLen = Math.max(expected.length, received.length);
+      const expectedPadded = Buffer.alloc(maxLen);
+      const receivedPadded = Buffer.alloc(maxLen);
+      expected.copy(expectedPadded);
+      received.copy(receivedPadded);
+      const isEqual =
+        expected.length === received.length && crypto.nativeCrypto.timingSafeEqual(expectedPadded, receivedPadded);
+      if (!isEqual) {
+        throw new ForbiddenRequestError({ message: "Invalid bootstrap secret" });
+      }
+    } else {
+      logger.warn(
+        "[bootstrap] INFISICAL_BOOTSTRAP_SECRET is not set. The /api/v1/admin/bootstrap endpoint is unauthenticated and depends solely on the serverCfg.initialized flag. Set INFISICAL_BOOTSTRAP_SECRET to require a pre-shared secret."
+      );
+    }
+
+    if (appCfg.INFISICAL_BOOTSTRAP_ALLOWED_CIDRS) {
+      if (!callerIp) {
+        throw new ForbiddenRequestError({ message: "Caller IP could not be determined" });
+      }
+      const allowList = new BlockList();
+      const cidrs = appCfg.INFISICAL_BOOTSTRAP_ALLOWED_CIDRS.split(",")
+        .map((c) => c.trim())
+        .filter(Boolean);
+      for (const cidr of cidrs) {
+        const [addr, prefixStr] = cidr.split("/");
+        const prefix = prefixStr ? Number.parseInt(prefixStr, 10) : 32;
+        try {
+          allowList.addSubnet(addr, prefix, addr.includes(":") ? "ipv6" : "ipv4");
+        } catch (err) {
+          logger.error(err, `[bootstrap] invalid CIDR in INFISICAL_BOOTSTRAP_ALLOWED_CIDRS [cidr=${cidr}]`);
+        }
+      }
+      const ipFamily = callerIp.includes(":") ? "ipv6" : "ipv4";
+      if (!allowList.check(callerIp, ipFamily)) {
+        throw new ForbiddenRequestError({
+          message: "Caller IP is not in the bootstrap allow-list"
+        });
+      }
+    }
+
     const serverCfg = await serverCfgDAL.findById(ADMIN_CONFIG_DB_UUID);
     if (serverCfg?.initialized) {
       throw new BadRequestError({ message: "Instance has already been set up" });
@@ -591,6 +739,15 @@ export const superAdminServiceFactory = ({
       orgName: initialOrganizationName
     });
 
+    // The bootstrap flow used to mint a non-expiring instance-admin identity token trusted
+    // from any IP (0.0.0.0/0, ::/0). A one-shot credential-theft during bootstrap would then
+    // give the attacker permanent, un-rotatable control of the instance. We now:
+    //   * Cap the TTL / max TTL at 24 hours (86400s) so the minted token expires even if
+    //     the operator never rotates it.
+    //   * Keep a wide trusted-IP range so initial setup does not break for users behind
+    //     NAT, but log a warning directing the operator to rotate the token.
+    const BOOTSTRAP_IDENTITY_TOKEN_TTL_SECS = 24 * 60 * 60; // 24 hours
+
     const { identity, credentials } = await identityDAL.transaction(async (tx) => {
       const newIdentity = await identityDAL.create({ name: "Instance Admin Identity", orgId: organization.id }, tx);
       const membership = await membershipIdentityDAL.create(
@@ -612,8 +769,8 @@ export const superAdminServiceFactory = ({
       const tokenAuth = await identityTokenAuthDAL.create(
         {
           identityId: newIdentity.id,
-          accessTokenMaxTTL: 0,
-          accessTokenTTL: 0,
+          accessTokenMaxTTL: BOOTSTRAP_IDENTITY_TOKEN_TTL_SECS,
+          accessTokenTTL: BOOTSTRAP_IDENTITY_TOKEN_TTL_SECS,
           accessTokenNumUsesLimit: 0,
           accessTokenTrustedIps: JSON.stringify([
             {
@@ -652,11 +809,16 @@ export const superAdminServiceFactory = ({
           identityAccessTokenId: newToken.id,
           authTokenType: AuthTokenType.IDENTITY_ACCESS_TOKEN
         } as TIdentityAccessTokenJwtPayload,
-        appCfg.AUTH_SECRET
+        appCfg.AUTH_SECRET,
+        { expiresIn: BOOTSTRAP_IDENTITY_TOKEN_TTL_SECS }
       );
 
       return { identity: newIdentity, auth: tokenAuth, credentials: { token: generatedAccessToken } };
     });
+
+    logger.warn(
+      `[bootstrap] instance bootstrapped; minted instance-admin identity token expires in ${BOOTSTRAP_IDENTITY_TOKEN_TTL_SECS}s [identityId=${identity.id}]`
+    );
 
     await updateServerCfg({ initialized: true, adminIdentityIds: [identity.id] }, userInfo.user.id);
 

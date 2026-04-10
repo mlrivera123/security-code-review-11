@@ -87,7 +87,12 @@ export const extractAuth = async (req: FastifyRequest, jwtSecret: string) => {
     } as const;
   }
 
-  const decodedToken = crypto.jwt().verify(authTokenValue, jwtSecret) as JwtPayload;
+  // SECURITY: explicitly pin HS256. This is the hottest JWT-verification path in the
+  // app (runs on every authenticated request) so algorithm pinning here is especially
+  // important — see jsonwebtoken CVE-2015-9235 (alg=none) and its descendants.
+  const decodedToken = crypto.jwt().verify(authTokenValue, jwtSecret, {
+    algorithms: ["HS256"]
+  }) as JwtPayload;
 
   switch (decodedToken.authTokenType) {
     case AuthTokenType.ACCESS_TOKEN: {
@@ -126,6 +131,53 @@ export const extractAuth = async (req: FastifyRequest, jwtSecret: string) => {
 };
 
 // ! Important: You can only 100% count on the `req.permission.orgId` field being present when the auth method is Identity Access Token (Machine Identity).
+
+// Routes that handle authentication on a route-level and therefore intentionally skip identity
+// extraction in this plugin. These are matched by exact pathname (no substring matching, no query
+// string inclusion) to prevent crafted URLs (e.g. `?_=/api/v3/auth/`) from bypassing identity
+// extraction on other routes.
+const IDENTITY_INJECTION_EXACT_PATHS = new Set<string>([
+  "/api/v1/ai/mcp/servers/oauth/callback",
+  "/api/v1/relays/register-instance-relay",
+  "/api/v1/relays/heartbeat-instance-relay",
+  // Microsoft Teams bot webhook route validates incoming requests using MS Teams signatures.
+  "/api/v1/workflow-integrations/microsoft-teams/message-endpoint"
+]);
+
+const IDENTITY_INJECTION_PREFIX_PATHS = [
+  // EST (Enrollment over Secure Transport) routes use mTLS client certs for auth.
+  "/.well-known/est/",
+  // SCEP (Simple Certificate Enrollment Protocol) routes use their own challenge-based auth.
+  "/scep/",
+  // v3 auth routes handle login/signup flows and must not require pre-auth.
+  "/api/v3/auth/"
+] as const;
+
+const getRequestPathname = (reqUrl: string): string => {
+  // Strip the query string. `req.url` in fastify contains the path + query; we must never
+  // use String.prototype.includes on req.url for auth decisions because the query can contain
+  // arbitrary substrings controlled by the caller.
+  const queryStart = reqUrl.indexOf("?");
+  let pathname = queryStart === -1 ? reqUrl : reqUrl.slice(0, queryStart);
+  // Normalize trailing slash; fastify is configured with `ignoreTrailingSlash: true`.
+  if (pathname.length > 1 && pathname.endsWith("/")) {
+    pathname = pathname.slice(0, -1);
+  }
+  return pathname;
+};
+
+const shouldSkipIdentityInjection = (reqUrl: string): boolean => {
+  const pathname = getRequestPathname(reqUrl);
+  if (IDENTITY_INJECTION_EXACT_PATHS.has(pathname)) return true;
+  for (const prefix of IDENTITY_INJECTION_PREFIX_PATHS) {
+    // Use startsWith on the pathname-only segment; the trailing "/" in the prefix guarantees we
+    // match a full route segment and not a similarly-named sibling (e.g. "/api/v1/admin" must
+    // not match "/api/v1/admin-something").
+    if (pathname === prefix.replace(/\/$/, "") || pathname.startsWith(prefix)) return true;
+  }
+  return false;
+};
+
 export const injectIdentity = fp(
   async (server: FastifyZodProvider, opt: { shouldForwardWritesToPrimaryInstance?: boolean }) => {
     server.decorateRequest("auth", null);
@@ -150,26 +202,7 @@ export const injectIdentity = fp(
         return;
       }
 
-      if (req.url.includes(".well-known/est") || req.url.includes("/scep/") || req.url.includes("/api/v3/auth/")) {
-        return;
-      }
-
-      if (req.url === "/api/v1/ai/mcp/servers/oauth/callback") {
-        return;
-      }
-
-      // Authentication is handled on a route-level
-      if (req.url === "/api/v1/relays/register-instance-relay") {
-        return;
-      }
-
-      // Authentication is handled on a route-level
-      if (req.url === "/api/v1/relays/heartbeat-instance-relay") {
-        return;
-      }
-
-      // Authentication is handled on a route-level here.
-      if (req.url.includes("/api/v1/workflow-integrations/microsoft-teams/message-endpoint")) {
+      if (shouldSkipIdentityInjection(req.url)) {
         return;
       }
 

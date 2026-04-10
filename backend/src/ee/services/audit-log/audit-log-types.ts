@@ -487,6 +487,7 @@ export enum EventType {
   ROTATE_APP_CONNECTION_CREDENTIALS = "rotate-app-connection-credentials",
   CREATE_SHARED_SECRET = "create-shared-secret",
   CREATE_SECRET_REQUEST = "create-secret-request",
+  SET_SECRET_REQUEST_VALUE = "set-secret-request-value",
   DELETE_SHARED_SECRET = "delete-shared-secret",
   READ_SHARED_SECRET = "read-shared-secret",
   GET_SECRET_SYNCS = "get-secret-syncs",
@@ -3706,6 +3707,15 @@ interface CreateSecretRequestEvent {
   };
 }
 
+interface SetSecretRequestValueEvent {
+  type: EventType.SET_SECRET_REQUEST_VALUE;
+  metadata: {
+    id: string;
+    name?: string;
+    accessType: string;
+  };
+}
+
 interface DeleteSharedSecretEvent {
   type: EventType.DELETE_SHARED_SECRET;
   metadata: {
@@ -6119,6 +6129,7 @@ export type Event =
   | ProjectAssumePrivilegesEvent
   | ProjectAssumePrivilegesExitEvent
   | CreateSecretRequestEvent
+  | SetSecretRequestValueEvent
   | SecretApprovalRequestReview
   | GetSecretRotationsEvent
   | GetSecretRotationEvent

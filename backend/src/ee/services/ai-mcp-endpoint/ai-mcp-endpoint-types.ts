@@ -116,6 +116,11 @@ export type TOAuthFinalizeDTO = {
   };
   userAgent: string;
   userIp: string;
+  // MFA state from the finalizing user's JWT. Propagated into the OAuth session so the
+  // eventual access token issued in oauthTokenExchange reflects the real MFA state and
+  // does not hard-code `isMfaVerified: true`.
+  isMfaVerified?: boolean;
+  mfaMethod?: string;
 };
 
 export type TOAuthTokenExchangeDTO = {
