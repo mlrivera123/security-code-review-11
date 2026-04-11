@@ -246,11 +246,15 @@ export const secretImportServiceFactory = ({
       });
     }
 
-    const sourceFolder = await folderDAL.findBySecretPath(
-      projectId,
-      importedEnv.slug,
-      data.path || secImpDoc.importPath
-    );
+    const importPath = data.path ?? secImpDoc.importPath;
+    if (data.environment !== undefined || data.path !== undefined) {
+      throwIfMissingSecretReadValueOrDescribePermission(permission, ProjectPermissionSecretActions.DescribeSecret, {
+        environment: importedEnv.slug,
+        secretPath: importPath
+      });
+    }
+
+    const sourceFolder = await folderDAL.findBySecretPath(projectId, importedEnv.slug, importPath);
     if (sourceFolder) {
       const existingImport = await secretImportDAL.findOne({
         folderId: sourceFolder.id,

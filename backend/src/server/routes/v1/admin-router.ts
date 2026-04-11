@@ -64,6 +64,11 @@ export const registerAdminRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
+    onRequest: (req, res, done) => {
+      verifyAuth([AuthMode.JWT, AuthMode.API_KEY, AuthMode.IDENTITY_ACCESS_TOKEN])(req, res, () => {
+        verifySuperAdmin(req, res, done);
+      });
+    },
     handler: async () => {
       const config = await getServerCfg();
       const serverEnvs = getConfig();

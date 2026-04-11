@@ -12,20 +12,56 @@ export type TIdentityAccessTokenDALFactory = ReturnType<typeof identityAccessTok
 export const identityAccessTokenDALFactory = (db: TDbClient) => {
   const identityAccessTokenOrm = ormify(db, TableName.IdentityAccessToken);
 
+  const buildFindOneQuery = (dbClient: Knex | TDbClient, filter: Partial<TIdentityAccessTokens>) =>
+    dbClient(TableName.IdentityAccessToken)
+      .where(filter)
+      .join(TableName.Identity, `${TableName.Identity}.id`, `${TableName.IdentityAccessToken}.identityId`)
+      .select(selectAllTableCols(TableName.IdentityAccessToken))
+      .select(db.ref("orgId").withSchema(TableName.Identity).as("identityOrgId"))
+      .select(db.ref("subOrganizationId").withSchema(TableName.IdentityAccessToken).as("subOrganizationId"))
+      .select(db.ref("name").withSchema(TableName.Identity).as("identityName"))
+      .first();
+
   const findOne = async (filter: Partial<TIdentityAccessTokens>, tx?: Knex) => {
     try {
-      const doc = await (tx || db.replicaNode())(TableName.IdentityAccessToken)
-        .where(filter)
-        .join(TableName.Identity, `${TableName.Identity}.id`, `${TableName.IdentityAccessToken}.identityId`)
-        .select(selectAllTableCols(TableName.IdentityAccessToken))
-        .select(db.ref("orgId").withSchema(TableName.Identity).as("identityOrgId"))
-        .select(db.ref("subOrganizationId").withSchema(TableName.IdentityAccessToken).as("subOrganizationId"))
-        .select(db.ref("name").withSchema(TableName.Identity).as("identityName"))
-        .first();
+      const doc = await buildFindOneQuery(tx || db.replicaNode(), filter);
 
       return doc;
     } catch (error) {
       throw new DatabaseError({ error, name: "IdAccessTokenFindOne" });
+    }
+  };
+
+  const findOnePrimary = async (filter: Partial<TIdentityAccessTokens>, tx?: Knex) => {
+    try {
+      const doc = await buildFindOneQuery(tx || db, filter);
+
+      return doc;
+    } catch (error) {
+      throw new DatabaseError({ error, name: "IdAccessTokenFindOne" });
+    }
+  };
+
+  const incrementUsageIfWithinLimit = async (id: string, tx?: Knex) => {
+    try {
+      const [doc] = await (tx || db)(TableName.IdentityAccessToken)
+        .where({ id, isAccessTokenRevoked: false })
+        .andWhere((builder) => {
+          void builder.where("accessTokenNumUsesLimit", 0).orWhere(
+            "accessTokenNumUses",
+            "<",
+            db.ref("accessTokenNumUsesLimit").withSchema(TableName.IdentityAccessToken)
+          );
+        })
+        .update({
+          accessTokenLastUsedAt: new Date(),
+          accessTokenNumUses: db.raw('"accessTokenNumUses" + 1') as unknown as number
+        })
+        .returning("*");
+
+      return doc;
+    } catch (error) {
+      throw new DatabaseError({ error, name: "IdAccessTokenIncrementUsageIfWithinLimit" });
     }
   };
 
@@ -143,5 +179,5 @@ export const identityAccessTokenDALFactory = (db: TDbClient) => {
     );
   };
 
-  return { ...identityAccessTokenOrm, findOne, removeExpiredTokens };
+  return { ...identityAccessTokenOrm, findOne, findOnePrimary, incrementUsageIfWithinLimit, removeExpiredTokens };
 };

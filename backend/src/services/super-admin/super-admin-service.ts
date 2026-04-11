@@ -1,4 +1,5 @@
 import { CronJob } from "cron";
+import { Knex } from "knex";
 
 import {
   AccessScope,
@@ -486,16 +487,32 @@ export const superAdminServiceFactory = ({
     return updatedServerCfg;
   };
 
+  const withSuperAdminInitLock = async <T>(handler: (tx: Knex) => Promise<T>) =>
+    serverCfgDAL.transaction(async (tx) => {
+      await tx.raw("SELECT pg_advisory_xact_lock(?)", [PgSqlLock.SuperAdminInit]);
+
+      const serverCfg = await serverCfgDAL.findById(ADMIN_CONFIG_DB_UUID, tx);
+      if (!serverCfg) {
+        throw new NotFoundError({ message: "Admin config not found" });
+      }
+
+      if (serverCfg.initialized) {
+        throw new BadRequestError({ message: "Instance has already been set up" });
+      }
+
+      return handler(tx);
+    });
+
   const adminSignUp = async ({ lastName, firstName, email, password, ip, userAgent }: TAdminSignUpDTO) => {
     const appCfg = getConfig();
 
     const sanitizedEmail = email.trim().toLowerCase();
-    const existingUser = await userDAL.findOne({ username: sanitizedEmail });
-    if (existingUser) throw new BadRequestError({ name: "Admin sign up", message: "User already exists" });
-
     const hashedPassword = await crypto.hashing().createHash(password, appCfg.SALT_ROUNDS);
 
-    const userInfo = await userDAL.transaction(async (tx) => {
+    const { organization, userInfo } = await withSuperAdminInitLock(async (tx) => {
+      const existingUser = await userDAL.findOne({ username: sanitizedEmail }, tx);
+      if (existingUser) throw new BadRequestError({ name: "Admin sign up", message: "User already exists" });
+
       const newUser = await userDAL.create(
         {
           firstName,
@@ -519,18 +536,25 @@ export const superAdminServiceFactory = ({
         tx
       );
 
-      return { user: newUser, enc: userEnc };
+      const organization = await orgService.createOrganization(
+        {
+          userId: newUser.id,
+          userEmail: newUser.email,
+          orgName: appCfg.INITIAL_ORGANIZATION_NAME ?? "Admin Org"
+        },
+        tx
+      );
+
+      await serverCfgDAL.update({ id: ADMIN_CONFIG_DB_UUID }, { initialized: true }, tx);
+
+      return {
+        organization,
+        userInfo: { user: newUser, enc: userEnc }
+      };
     });
 
-    const initialOrganizationName = appCfg.INITIAL_ORGANIZATION_NAME ?? "Admin Org";
+    await keyStore.deleteItem(ADMIN_CONFIG_KEY);
 
-    const organization = await orgService.createOrganization({
-      userId: userInfo.user.id,
-      userEmail: userInfo.user.email,
-      orgName: initialOrganizationName
-    });
-
-    await updateServerCfg({ initialized: true }, userInfo.user.id);
     const token = await authService.generateUserTokens({
       user: userInfo.user,
       authMethod: AuthMethod.EMAIL,
@@ -545,15 +569,13 @@ export const superAdminServiceFactory = ({
   const bootstrapInstance = async ({ email, password, organizationName }: TAdminBootstrapInstanceDTO) => {
     const appCfg = getConfig();
     const sanitizedEmail = email.trim().toLowerCase();
-    const serverCfg = await serverCfgDAL.findById(ADMIN_CONFIG_DB_UUID);
-    if (serverCfg?.initialized) {
-      throw new BadRequestError({ message: "Instance has already been set up" });
-    }
 
-    const existingUser = await userDAL.findOne({ email: sanitizedEmail });
-    if (existingUser) throw new BadRequestError({ name: "Instance initialization", message: "User already exists" });
+    const { identity, organization, userInfo, credentials } = await withSuperAdminInitLock(async (tx) => {
+      const existingUser = await userDAL.findOne({ email: sanitizedEmail }, tx);
+      if (existingUser) {
+        throw new BadRequestError({ name: "Instance initialization", message: "User already exists" });
+      }
 
-    const userInfo = await userDAL.transaction(async (tx) => {
       const newUser = await userDAL.create(
         {
           firstName: "Admin",
@@ -569,29 +591,24 @@ export const superAdminServiceFactory = ({
         tx
       );
 
-      const hashedPassword = await crypto.hashing().createHash(password, appCfg.SALT_ROUNDS);
-
       const userEnc = await userDAL.createUserEncryption(
         {
           userId: newUser.id,
           encryptionVersion: 2,
-          hashedPassword
+          hashedPassword: await crypto.hashing().createHash(password, appCfg.SALT_ROUNDS)
         },
         tx
       );
 
-      return { user: newUser, enc: userEnc };
-    });
+      const organization = await orgService.createOrganization(
+        {
+          userId: newUser.id,
+          userEmail: newUser.email,
+          orgName: organizationName ?? "Admin Org"
+        },
+        tx
+      );
 
-    const initialOrganizationName = organizationName ?? "Admin Org";
-
-    const organization = await orgService.createOrganization({
-      userId: userInfo.user.id,
-      userEmail: userInfo.user.email,
-      orgName: initialOrganizationName
-    });
-
-    const { identity, credentials } = await identityDAL.transaction(async (tx) => {
       const newIdentity = await identityDAL.create({ name: "Instance Admin Identity", orgId: organization.id }, tx);
       const membership = await membershipIdentityDAL.create(
         {
@@ -655,10 +672,21 @@ export const superAdminServiceFactory = ({
         appCfg.AUTH_SECRET
       );
 
-      return { identity: newIdentity, auth: tokenAuth, credentials: { token: generatedAccessToken } };
+      await serverCfgDAL.update(
+        { id: ADMIN_CONFIG_DB_UUID },
+        { initialized: true, adminIdentityIds: [newIdentity.id] },
+        tx
+      );
+
+      return {
+        identity: newIdentity,
+        organization,
+        userInfo: { user: newUser, enc: userEnc },
+        credentials: { token: generatedAccessToken }
+      };
     });
 
-    await updateServerCfg({ initialized: true, adminIdentityIds: [identity.id] }, userInfo.user.id);
+    await keyStore.deleteItem(ADMIN_CONFIG_KEY);
 
     return {
       user: userInfo,

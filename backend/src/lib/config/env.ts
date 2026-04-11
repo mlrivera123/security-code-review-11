@@ -90,6 +90,13 @@ const envSchema = z
       .default("false")
       .transform((el) => el === "true"),
     HOST: zpStr(z.string().default("localhost")),
+    TRUST_PROXY_CIDRS: zpStr(
+      z
+        .string()
+        .default("loopback,linklocal,uniquelocal")
+        .transform((value) => value.split(",").map((entry) => entry.trim()).filter(Boolean))
+        .describe("Comma-separated list of trusted reverse proxy IPs or CIDR ranges")
+    ),
     DB_CONNECTION_URI: zpStr(z.string().describe("Postgres database connection string")).default(
       `postgresql://${process.env.DB_USER}:${process.env.DB_PASSWORD}@${process.env.DB_HOST}:${process.env.DB_PORT}/${process.env.DB_NAME}`
     ),
@@ -276,7 +283,7 @@ const envSchema = z
     // gitlab
     CLIENT_ID_GITLAB: zpStr(z.string().optional()),
     CLIENT_SECRET_GITLAB: zpStr(z.string().optional()),
-    URL_GITLAB_URL: zpStr(z.string().optional().default(GITLAB_URL)),
+    URL_GITLAB_URL: zpStr(z.string().url().optional().default(GITLAB_URL).transform(removeTrailingSlash)),
     // SECRET-SCANNING
     SECRET_SCANNING_WEBHOOK_PROXY: zpStr(z.string().optional()),
     SECRET_SCANNING_WEBHOOK_SECRET: zpStr(z.string().optional()),

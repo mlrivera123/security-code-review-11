@@ -56,7 +56,8 @@ export const retrieveDbtAccount = async (config: TDbtConnectionConfig) => {
   await axios.get(`${dbtUrl}/api/v2/accounts/${credentials.accountId}/`, {
     headers: {
       Authorization: `Bearer ${credentials.apiToken}`
-    }
+    },
+    maxRedirects: 0
   });
 };
 
@@ -95,7 +96,8 @@ export const listDbtProjects = async (config: TDbtConnectionConfig) => {
       {
         headers: {
           Authorization: `Bearer ${credentials.apiToken}`
-        }
+        },
+        maxRedirects: 0
       }
     );
 

@@ -687,13 +687,10 @@ export const secretServiceFactory = ({
       const secretImports = await secretImportDAL.findByFolderIds(paths.map((p) => p.folderId));
       const allowedImports = secretImports.filter(({ importEnv, importPath, isReplication }) =>
         !isReplication &&
-        // if its service token allow full access over imported one
-        actor === ActorType.SERVICE
-          ? true
-          : hasSecretReadValueOrDescribePermission(permission, ProjectPermissionSecretActions.ReadValue, {
-              environment: importEnv.slug,
-              secretPath: importPath
-            })
+        hasSecretReadValueOrDescribePermission(permission, ProjectPermissionSecretActions.ReadValue, {
+          environment: importEnv.slug,
+          secretPath: importPath
+        })
       );
       const importedSecrets = await fnSecretsFromImports({
         allowedImports,
@@ -793,13 +790,10 @@ export const secretServiceFactory = ({
     if (!secret && includeImports) {
       const secretImports = await secretImportDAL.find({ folderId, isReplication: false });
       const allowedImports = secretImports.filter(({ importEnv, importPath }) =>
-        // if its service token allow full access over imported one
-        actor === ActorType.SERVICE
-          ? true
-          : hasSecretReadValueOrDescribePermission(permission, ProjectPermissionSecretActions.ReadValue, {
-              environment: importEnv.slug,
-              secretPath: importPath
-            })
+        hasSecretReadValueOrDescribePermission(permission, ProjectPermissionSecretActions.ReadValue, {
+          environment: importEnv.slug,
+          secretPath: importPath
+        })
       );
 
       const importedSecrets = await fnSecretsFromImports({

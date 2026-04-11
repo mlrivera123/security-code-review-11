@@ -78,6 +78,8 @@ export const authPaswordServiceFactory = ({
     await userDAL.updateUserEncryptionByUserId(userId, {
       hashedPassword: newHashedPassword
     });
+
+    await tokenService.revokeAllMySessions(userId);
   };
 
   /*
@@ -123,6 +125,8 @@ export const authPaswordServiceFactory = ({
     await totpConfigDAL.delete({
       userId
     });
+
+    await tokenService.revokeAllMySessions(userId);
   };
 
   const getBackupPrivateKeyOfUser = async (userId: string) => {

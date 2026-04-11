@@ -43,7 +43,7 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
     config: {
       rateLimit: authRateLimit
     },
-    onRequest: verifyAuth([AuthMode.JWT], { requireOrg: false }),
+    onRequest: verifyAuth([AuthMode.JWT]),
     handler: async (req, res) => {
       const appCfg = getConfig();
 

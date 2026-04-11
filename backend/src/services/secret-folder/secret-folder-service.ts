@@ -59,6 +59,8 @@ type TSecretFolderServiceFactoryDep = {
 
 export type TSecretFolderServiceFactory = ReturnType<typeof secretFolderServiceFactory>;
 
+type TProjectFolderPermission = Awaited<ReturnType<TPermissionServiceFactory["getProjectPermission"]>>["permission"];
+
 export const secretFolderServiceFactory = ({
   folderDAL,
   snapshotService,
@@ -71,6 +73,36 @@ export const secretFolderServiceFactory = ({
   secretV2BridgeDAL,
   dynamicSecretDAL
 }: TSecretFolderServiceFactoryDep) => {
+  const canReadFolderPath = (permission: TProjectFolderPermission, environment: string, secretPath: string) =>
+    permission.can(ProjectPermissionActions.Read, subject(ProjectPermissionSub.SecretFolders, { environment, secretPath }));
+
+  const filterFoldersByResolvedPathPermission = async <T extends { id: string }>(
+    projectId: string,
+    permission: TProjectFolderPermission,
+    folders: T[]
+  ) => {
+    if (!folders.length) return folders;
+
+    const folderPaths = await folderDAL.findSecretPathByFolderIds(
+      projectId,
+      folders.map(({ id }) => id)
+    );
+
+    const allowedFolderIds = new Set(
+      folderPaths
+        .filter((folder): folder is NonNullable<(typeof folderPaths)[number]> => Boolean(folder))
+        .filter((folder) => canReadFolderPath(permission, folder.environmentSlug, folder.path))
+        .map((folder) => folder.id)
+    );
+
+    return folders.filter((folder) => allowedFolderIds.has(folder.id));
+  };
+
+  const filterFoldersWithPathPermission = <T extends { environment: string; path: string }>(
+    permission: TProjectFolderPermission,
+    folders: T[]
+  ) => folders.filter((folder) => canReadFolderPath(permission, folder.environment, folder.path));
+
   const createFolder = async ({
     projectId,
     actor,
@@ -764,9 +796,7 @@ export const secretFolderServiceFactory = ({
     recursive,
     lastSecretModified
   }: TGetFolderDTO) => {
-    // folder list is allowed to be read by anyone
-    // permission to check does user has access
-    await permissionService.getProjectPermission({
+    const { permission } = await permissionService.getProjectPermission({
       actor,
       actorId,
       projectId,
@@ -802,7 +832,8 @@ export const secretFolderServiceFactory = ({
         .map((folder) => ({
           ...folder,
           relativePath: folder.path
-        }));
+        }))
+        .filter((folder) => canReadFolderPath(permission, folder.environment, folder.path));
     }
 
     const folders = await folderDAL.findByMultiEnv({
@@ -814,12 +845,14 @@ export const secretFolderServiceFactory = ({
       limit,
       offset
     });
+    const visibleFolders = await filterFoldersByResolvedPathPermission(projectId, permission, folders);
+
     if (lastSecretModified) {
-      return folders.filter((el) =>
+      return visibleFolders.filter((el) =>
         el.lastSecretModified ? el.lastSecretModified >= new Date(lastSecretModified) : false
       );
     }
-    return folders;
+    return visibleFolders;
   };
 
   // get folders for multiple envs
@@ -833,9 +866,7 @@ export const secretFolderServiceFactory = ({
     path: secretPath,
     ...params
   }: Omit<TGetFolderDTO, "environment"> & { environments: string[] }) => {
-    // folder list is allowed to be read by anyone
-    // permission to check does user has access
-    await permissionService.getProjectPermission({
+    const { permission } = await permissionService.getProjectPermission({
       actor,
       actorId,
       projectId,
@@ -861,7 +892,7 @@ export const secretFolderServiceFactory = ({
       ...params
     });
 
-    return folders;
+    return filterFoldersByResolvedPathPermission(projectId, permission, folders);
   };
 
   // get the unique count of folders within a project path
@@ -875,9 +906,7 @@ export const secretFolderServiceFactory = ({
     path: secretPath,
     search
   }: Omit<TGetFolderDTO, "environment"> & { environments: string[] }) => {
-    // folder list is allowed to be read by anyone
-    // permission to check does user has access
-    await permissionService.getProjectPermission({
+    const { permission } = await permissionService.getProjectPermission({
       actor,
       actorId,
       projectId,
@@ -893,27 +922,21 @@ export const secretFolderServiceFactory = ({
     const parentFolders = await folderDAL.findBySecretPathMultiEnv(projectId, environments, secretPath);
     if (!parentFolders.length) return 0;
 
-    const folders = await folderDAL.find(
-      {
-        $in: {
-          envId: envs.map((env) => env.id),
-          parentId: parentFolders.map((folder) => folder.id)
-        },
-        isReserved: false,
-        $search: search ? { name: `%${search}%` } : undefined
-      },
-      { countDistinct: "name" }
-    );
+    const folders = await folderDAL.findByMultiEnv({
+      environmentIds: envs.map((env) => env.id),
+      parentIds: parentFolders.map((folder) => folder.id),
+      search
+    });
 
-    return Number(folders[0]?.count ?? 0);
+    const visibleFolders = await filterFoldersByResolvedPathPermission(projectId, permission, folders);
+
+    return new Set(visibleFolders.map((folder) => folder.name)).size;
   };
 
   const getFolderById = async ({ actor, actorId, actorOrgId, actorAuthMethod, id }: TGetFolderByIdDTO) => {
     const folder = await folderDAL.findById(id);
     if (!folder) throw new NotFoundError({ message: `Folder with ID '${id}' not found` });
-    // folder list is allowed to be read by anyone
-    // permission to check does user has access
-    await permissionService.getProjectPermission({
+    const { permission } = await permissionService.getProjectPermission({
       actor,
       actorId,
       projectId: folder.projectId,
@@ -930,6 +953,14 @@ export const secretFolderServiceFactory = ({
       });
     }
 
+    ForbiddenError.from(permission).throwUnlessCan(
+      ProjectPermissionActions.Read,
+      subject(ProjectPermissionSub.SecretFolders, {
+        environment: folderWithPath.environmentSlug,
+        secretPath: folderWithPath.path
+      })
+    );
+
     return {
       ...folder,
       path: folderWithPath.path
@@ -940,9 +971,7 @@ export const secretFolderServiceFactory = ({
     { projectId, environments, secretPath }: TGetFoldersDeepByEnvsDTO,
     actor: OrgServiceActor
   ) => {
-    // folder list is allowed to be read by anyone
-    // permission to check does user have access
-    await permissionService.getProjectPermission({
+    const { permission } = await permissionService.getProjectPermission({
       actor: actor.type,
       actorId: actor.id,
       projectId,
@@ -964,13 +993,11 @@ export const secretFolderServiceFactory = ({
 
     const folders = await folderDAL.findByEnvsDeep({ parentIds: parentFolders.map((parent) => parent.id) });
 
-    return folders;
+    return filterFoldersWithPathPermission(permission, folders);
   };
 
   const getProjectEnvironmentsFolders = async (projectId: string, actor: OrgServiceActor) => {
-    // folder list is allowed to be read by anyone
-    // permission is to check if user has access
-    await permissionService.getProjectPermission({
+    const { permission } = await permissionService.getProjectPermission({
       actor: actor.type,
       actorId: actor.id,
       projectId,
@@ -989,7 +1016,7 @@ export const secretFolderServiceFactory = ({
     });
 
     const environmentFolders = Object.fromEntries(
-      environments.map((env) => {
+      environments.flatMap((env) => {
         const relevantFolders = folders.filter((folder) => folder.envId === env.id);
         const foldersMap = Object.fromEntries(relevantFolders.map((folder) => [folder.id, folder]));
 
@@ -1017,7 +1044,14 @@ export const secretFolderServiceFactory = ({
           description?: string | undefined;
         }[];
 
-        return [env.slug, { ...env, folders: foldersWithPath }];
+        const visibleFolders = foldersWithPath.filter((folder) => canReadFolderPath(permission, env.slug, folder.path));
+        const hasEnvironmentAccess = canReadFolderPath(permission, env.slug, "/");
+
+        if (!visibleFolders.length && !hasEnvironmentAccess) {
+          return [];
+        }
+
+        return [[env.slug, { ...env, folders: visibleFolders }]];
       })
     );
 

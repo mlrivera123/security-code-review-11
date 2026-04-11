@@ -73,7 +73,7 @@ export const main = async ({
   const server = fastify({
     logger: appCfg.NODE_ENV === "test" ? false : logger,
     genReqId: () => `req-${alphaNumericNanoId(14)}`,
-    trustProxy: true,
+    trustProxy: appCfg.TRUST_PROXY_CIDRS,
 
     connectionTimeout: 100_000,
     ignoreTrailingSlash: true,
@@ -140,7 +140,6 @@ export const main = async ({
     );
 
     await server.register(registerResponseSchemaHooks);
-    // pull ip based on various proxy headers
     await server.register(fastifyIp);
 
     if (appCfg.OTEL_TELEMETRY_COLLECTION_ENABLED) {

@@ -2,6 +2,8 @@ import { getConfig } from "@app/lib/config/env";
 import { request } from "@app/lib/config/request";
 import { crypto } from "@app/lib/crypto";
 import { BadRequestError, ForbiddenRequestError, InternalServerError, NotFoundError } from "@app/lib/errors";
+import { removeTrailingSlash } from "@app/lib/fn";
+import { blockLocalAndPrivateIpAddresses } from "@app/lib/validator";
 
 import { Integrations, IntegrationUrls } from "./integration-list";
 
@@ -362,9 +364,11 @@ const exchangeCodeGitlab = async ({ code, url }: { code: string; url?: string })
     throw new BadRequestError({ message: "Missing client id and client secret" });
   }
 
+  const gitlabUrl = await getPinnedGitLabUrl(url);
+
   const res = (
     await request.post<ExchangeCodeGitlabResponse>(
-      url ? `${url}/oauth/token` : IntegrationUrls.GITLAB_TOKEN_URL,
+      `${gitlabUrl}/oauth/token`,
       new URLSearchParams({
         grant_type: "authorization_code",
         code,
@@ -386,7 +390,7 @@ const exchangeCodeGitlab = async ({ code, url }: { code: string; url?: string })
     accessToken: res.access_token,
     refreshToken: res.refresh_token,
     accessExpiresAt,
-    url
+    url: gitlabUrl
   };
 };
 
@@ -436,6 +440,17 @@ type TExchangeReturn = {
   teamId?: string;
   accountId?: string;
   installationName?: string;
+};
+
+const getPinnedGitLabUrl = async (url?: string | null) => {
+  const configuredUrl = removeTrailingSlash(getConfig().URL_GITLAB_URL || IntegrationUrls.GITLAB_URL);
+
+  if (url && removeTrailingSlash(url) !== configuredUrl) {
+    throw new BadRequestError({ message: "Invalid GitLab URL" });
+  }
+
+  await blockLocalAndPrivateIpAddresses(configuredUrl);
+  return configuredUrl;
 };
 
 /**
@@ -621,12 +636,13 @@ const exchangeRefreshGitLab = async ({ refreshToken, url }: { url?: string | nul
   if (!appCfg.CLIENT_ID_GITLAB || !appCfg.CLIENT_SECRET_GITLAB) {
     throw new BadRequestError({ message: "Missing client id and client secret" });
   }
+  const gitlabUrl = await getPinnedGitLabUrl(url);
   const {
     data
   }: {
     data: RefreshTokenGitLabResponse;
   } = await request.post(
-    url ? `${url}/oauth/token` : IntegrationUrls.GITLAB_TOKEN_URL,
+    `${gitlabUrl}/oauth/token`,
     new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
@@ -646,7 +662,8 @@ const exchangeRefreshGitLab = async ({ refreshToken, url }: { url?: string | nul
   return {
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
-    accessExpiresAt
+    accessExpiresAt,
+    url: gitlabUrl
   };
 };
 
@@ -776,6 +793,7 @@ export const exchangeRefresh = async (
   accessToken: string;
   refreshToken: string;
   accessExpiresAt: Date;
+  url?: string;
 }> => {
   switch (integration) {
     case Integrations.AZURE_APP_CONFIGURATION:

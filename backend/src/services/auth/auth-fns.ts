@@ -7,6 +7,7 @@ import { BadRequestError, ForbiddenRequestError, UnauthorizedError } from "@app/
 
 import {
   AuthMethod,
+  AuthModeJwtTokenPayload,
   AuthModeProviderJwtTokenPayload,
   AuthModeProviderSignUpTokenPayload,
   AuthTokenType
@@ -45,11 +46,57 @@ export const validateSignUpAuthorization = (token: string, userId: string, valid
     });
   }
 
-  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET) as AuthModeProviderSignUpTokenPayload;
-  if (!validate) return decodedToken;
+  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET) as Partial<AuthModeProviderSignUpTokenPayload> & {
+    authTokenType?: AuthTokenType;
+    userId?: string;
+  };
+  if (!validate) return decodedToken as AuthModeProviderSignUpTokenPayload;
 
-  if (decodedToken.authTokenType === AuthTokenType.REFRESH_TOKEN) throw new UnauthorizedError();
+  if (decodedToken.authTokenType !== AuthTokenType.SIGNUP_TOKEN) throw new UnauthorizedError();
   if (decodedToken.userId !== userId) throw new UnauthorizedError();
+
+  return decodedToken as AuthModeProviderSignUpTokenPayload;
+};
+
+export const validateAccessTokenAuthorization = (token?: string) => {
+  if (!token) throw new UnauthorizedError();
+
+  const appCfg = getConfig();
+  const [AUTH_TOKEN_TYPE, AUTH_TOKEN_VALUE] = <[string, string]>token?.split(" ", 2) ?? [null, null];
+  if (AUTH_TOKEN_TYPE === null) {
+    throw new UnauthorizedError({ message: "Missing Authorization Header in the request header." });
+  }
+  if (AUTH_TOKEN_TYPE.toLowerCase() !== "bearer") {
+    throw new UnauthorizedError({
+      message: `The provided authentication type '${AUTH_TOKEN_TYPE}' is not supported.`
+    });
+  }
+  if (AUTH_TOKEN_VALUE === null) {
+    throw new UnauthorizedError({
+      message: "Missing Authorization Body in the request header"
+    });
+  }
+
+  const decodedToken = crypto.jwt().verify(AUTH_TOKEN_VALUE, appCfg.AUTH_SECRET) as Partial<AuthModeJwtTokenPayload>;
+
+  if (decodedToken.authTokenType !== AuthTokenType.ACCESS_TOKEN) {
+    throw new UnauthorizedError({
+      message: "The provided authentication token type is not supported."
+    });
+  }
+
+  if (
+    !decodedToken.userId ||
+    !decodedToken.authMethod ||
+    !decodedToken.tokenVersionId ||
+    typeof decodedToken.accessVersion !== "number"
+  ) {
+    throw new UnauthorizedError({
+      message: "The provided authentication token is invalid."
+    });
+  }
+
+  return decodedToken as AuthModeJwtTokenPayload;
 };
 
 export const validatePasswordResetAuthorization = (token?: string) => {

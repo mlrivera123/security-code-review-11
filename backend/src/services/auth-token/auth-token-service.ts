@@ -184,7 +184,7 @@ export const tokenServiceFactory = ({ tokenDAL, userDAL, orgDAL }: TAuthTokenSer
 
     const decodedToken = crypto.jwt().verify(refreshToken, appCfg.AUTH_SECRET) as AuthModeRefreshJwtTokenPayload;
 
-    if (decodedToken.authTokenType !== AuthTokenType.ACCESS_TOKEN)
+    if (decodedToken.authTokenType !== AuthTokenType.REFRESH_TOKEN)
       throw new UnauthorizedError({
         message: "The token provided is not a refresh token",
         name: "InvalidToken"

@@ -48,6 +48,17 @@ export const getGitLabInstanceUrl = async (instanceUrl?: string) => {
   return gitLabInstanceUrl;
 };
 
+const getGitLabOAuthInstanceUrl = async (instanceUrl?: string) => {
+  const configuredUrl = removeTrailingSlash(getConfig().URL_GITLAB_URL || IntegrationUrls.GITLAB_URL);
+
+  if (instanceUrl && removeTrailingSlash(instanceUrl) !== configuredUrl) {
+    throw new BadRequestError({ message: "Invalid GitLab instance URL" });
+  }
+
+  await blockLocalAndPrivateIpAddresses(configuredUrl);
+  return configuredUrl;
+};
+
 export const getGitLabClient = async (accessToken: string, instanceUrl?: string, isOAuth = false) => {
   const host = await getGitLabInstanceUrl(instanceUrl);
 
@@ -86,7 +97,7 @@ export const refreshGitLabToken = async (
   });
 
   try {
-    const url = await getGitLabInstanceUrl(instanceUrl);
+    const url = await getGitLabOAuthInstanceUrl(instanceUrl);
     const { data } = await request.post<GitLabOAuthTokenResponse>(`${url}/oauth/token`, payload.toString(), {
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -98,7 +109,7 @@ export const refreshGitLabToken = async (
 
     const encryptedCredentials = await encryptAppConnectionCredentials({
       credentials: {
-        instanceUrl,
+        instanceUrl: url,
         tokenType: data.token_type,
         createdAt: new Date(data.created_at * 1000).toISOString(),
         refreshToken: data.refresh_token,
@@ -144,7 +155,7 @@ export const exchangeGitLabOAuthCode = async (
       client_secret: INF_APP_CONNECTION_GITLAB_OAUTH_CLIENT_SECRET,
       redirect_uri: `${SITE_URL}/organization/app-connections/gitlab/oauth/callback`
     });
-    const url = await getGitLabInstanceUrl(instanceUrl);
+    const url = await getGitLabOAuthInstanceUrl(instanceUrl);
 
     const response = await request.post<GitLabOAuthTokenResponse>(`${url}/oauth/token`, payload.toString(), {
       headers: {
@@ -177,8 +188,10 @@ export const validateGitLabConnectionCredentials = async (config: TGitLabConnect
 
   let accessToken: string;
   let oauthData: GitLabOAuthTokenResponse | null = null;
+  let oauthInstanceUrl: string | undefined;
 
   if (method === GitLabConnectionMethod.OAuth && "code" in inputCredentials) {
+    oauthInstanceUrl = await getGitLabOAuthInstanceUrl(inputCredentials.instanceUrl);
     oauthData = await exchangeGitLabOAuthCode(inputCredentials.code, inputCredentials.instanceUrl);
     accessToken = oauthData.access_token;
   } else if (method === GitLabConnectionMethod.AccessToken && "accessToken" in inputCredentials) {
@@ -192,7 +205,7 @@ export const validateGitLabConnectionCredentials = async (config: TGitLabConnect
   try {
     const client = await getGitLabClient(
       accessToken,
-      inputCredentials.instanceUrl,
+      oauthInstanceUrl ?? inputCredentials.instanceUrl,
       method === GitLabConnectionMethod.OAuth
     );
     await client.Users.showCurrentUser();
@@ -213,7 +226,7 @@ export const validateGitLabConnectionCredentials = async (config: TGitLabConnect
   if (method === GitLabConnectionMethod.OAuth && oauthData) {
     return {
       accessToken,
-      instanceUrl: inputCredentials.instanceUrl,
+      instanceUrl: oauthInstanceUrl,
       refreshToken: oauthData.refresh_token,
       expiresAt: new Date(Date.now() + oauthData.expires_in * 1000 - 60000),
       tokenType: oauthData.token_type,

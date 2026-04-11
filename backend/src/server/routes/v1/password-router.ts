@@ -4,7 +4,7 @@ import { BackupPrivateKeySchema } from "@app/db/schemas";
 import { getConfig } from "@app/lib/config/env";
 import { authRateLimit, smtpRateLimit } from "@app/server/config/rateLimiter";
 import { verifyAuth } from "@app/server/plugins/auth/verify-auth";
-import { validateSignUpAuthorization } from "@app/services/auth/auth-fns";
+import { validatePasswordResetAuthorization } from "@app/services/auth/auth-fns";
 import { ActorType, AuthMode } from "@app/services/auth/auth-type";
 
 export const registerPasswordRouter = async (server: FastifyZodProvider) => {
@@ -24,7 +24,7 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
       }
     },
     handler: async (req) => {
-      const token = validateSignUpAuthorization(req.headers.authorization as string, "", false)!;
+      const token = validatePasswordResetAuthorization(req.headers.authorization);
       const backupPrivateKey = await server.services.password.getBackupPrivateKeyOfUser(token.userId);
       if (!backupPrivateKey) throw new Error("Failed to find backup key");
 
@@ -58,7 +58,7 @@ export const registerPasswordRouter = async (server: FastifyZodProvider) => {
       }
     },
     handler: async (req) => {
-      const token = validateSignUpAuthorization(req.headers.authorization as string, "", false)!;
+      const token = validatePasswordResetAuthorization(req.headers.authorization);
       await server.services.password.resetPasswordByBackupKey({
         ...req.body,
         userId: token.userId

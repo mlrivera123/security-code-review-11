@@ -40,7 +40,7 @@ export const identityAccessTokenServiceFactory = ({
       createdAt: accessTokenCreatedAt
     } = identityAccessToken;
 
-    if (accessTokenNumUsesLimit > 0 && accessTokenNumUses > 0 && accessTokenNumUses > accessTokenNumUsesLimit) {
+    if (accessTokenNumUsesLimit > 0 && accessTokenNumUses >= accessTokenNumUsesLimit) {
       await identityAccessTokenDAL.deleteById(tokenId);
       throw new UnauthorizedError({
         message: "Unable to renew because access token number of uses limit reached"
@@ -86,15 +86,15 @@ export const identityAccessTokenServiceFactory = ({
       throw new BadRequestError({ message: "Only identity access tokens can be renewed" });
     }
 
-    const identityAccessToken = await identityAccessTokenDAL.findOne({
+    const identityAccessToken = await identityAccessTokenDAL.findOnePrimary({
       [`${TableName.IdentityAccessToken}.id` as "id"]: decodedToken.identityAccessTokenId,
       isAccessTokenRevoked: false
     });
     if (!identityAccessToken) throw new UnauthorizedError({ message: "No identity access token found" });
 
-    let { accessTokenNumUses } = identityAccessToken;
+    let accessTokenNumUses = identityAccessToken.accessTokenNumUses;
     const tokenStatusInCache = await accessTokenQueue.getIdentityTokenDetailsInCache(identityAccessToken.id);
-    if (tokenStatusInCache) {
+    if (tokenStatusInCache && tokenStatusInCache.numberOfUses > accessTokenNumUses) {
       accessTokenNumUses = tokenStatusInCache.numberOfUses;
     }
     await validateAccessTokenExp({ ...identityAccessToken, accessTokenNumUses });
@@ -184,8 +184,9 @@ export const identityAccessTokenServiceFactory = ({
   };
 
   const fnValidateIdentityAccessToken = async (token: TIdentityAccessTokenJwtPayload, ipAddress?: string) => {
-    const identityAccessToken = await identityAccessTokenDAL.findOne({
-      [`${TableName.IdentityAccessToken}.id` as "id"]: token.identityAccessTokenId
+    const identityAccessToken = await identityAccessTokenDAL.findOnePrimary({
+      [`${TableName.IdentityAccessToken}.id` as "id"]: token.identityAccessTokenId,
+      isAccessTokenRevoked: false
     });
     if (!identityAccessToken) throw new UnauthorizedError({ message: "No identity access token found" });
 
@@ -223,14 +224,14 @@ export const identityAccessTokenServiceFactory = ({
     const orgName = identityOrgDetails.name;
     const parentOrgId = identityOrgDetails.parentOrgId || rootOrgId;
 
-    let { accessTokenNumUses } = identityAccessToken;
-    const tokenStatusInCache = await accessTokenQueue.getIdentityTokenDetailsInCache(identityAccessToken.id);
-    if (tokenStatusInCache) {
-      accessTokenNumUses = tokenStatusInCache.numberOfUses;
-    }
-    await validateAccessTokenExp({ ...identityAccessToken, accessTokenNumUses });
+    await validateAccessTokenExp(identityAccessToken);
 
-    await accessTokenQueue.updateIdentityAccessTokenStatus(identityAccessToken.id, Number(accessTokenNumUses) + 1);
+    const incrementedToken = await identityAccessTokenDAL.incrementUsageIfWithinLimit(identityAccessToken.id);
+    if (!incrementedToken) {
+      await identityAccessTokenDAL.deleteById(identityAccessToken.id);
+      throw new UnauthorizedError({ message: "Unable to use identity access token because its use limit was reached" });
+    }
+
     return { ...identityAccessToken, orgId, rootOrgId, parentOrgId, orgName };
   };
 

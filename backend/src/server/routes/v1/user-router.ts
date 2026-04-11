@@ -75,7 +75,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    onRequest: verifyAuth([AuthMode.JWT], { requireOrg: false }),
+    onRequest: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       if (req.auth.authMode === AuthMode.JWT && req.auth.user.email) {
         await server.services.user.removeMyDuplicateAccounts(req.auth.user.email, req.permission.id);
@@ -247,9 +247,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    onRequest: verifyAuth([AuthMode.JWT], {
-      requireOrg: false
-    }),
+    onRequest: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       return server.services.totp.registerUserTotp({
         userId: req.permission.id
@@ -274,9 +272,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    onRequest: verifyAuth([AuthMode.JWT], {
-      requireOrg: false
-    }),
+    onRequest: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       return server.services.totp.verifyUserTotpConfig({
         userId: req.permission.id,
@@ -347,9 +343,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         200: z.any() // Returns PublicKeyCredentialCreationOptionsJSON from @simplewebauthn/server
       }
     },
-    onRequest: verifyAuth([AuthMode.JWT], {
-      requireOrg: false
-    }),
+    onRequest: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       return server.services.webAuthn.generateRegistrationOptions({
         userId: req.permission.id
@@ -389,9 +383,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    onRequest: verifyAuth([AuthMode.JWT], {
-      requireOrg: false
-    }),
+    onRequest: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       return server.services.webAuthn.verifyRegistrationResponse({
         userId: req.permission.id,

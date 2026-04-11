@@ -127,7 +127,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    preHandler: verifyAuth([AuthMode.JWT, AuthMode.API_KEY], { requireOrg: false }),
+    preHandler: verifyAuth([AuthMode.JWT, AuthMode.API_KEY]),
     handler: async (req) => {
       const user = await server.services.user.updateAuthMethods(req.permission.id, req.body.authMethods);
       return { user };
@@ -154,7 +154,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    preHandler: verifyAuth([AuthMode.JWT], { requireOrg: false }),
+    preHandler: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       const result = await server.services.user.requestEmailChangeOTP({
         userId: req.permission.id,
@@ -182,7 +182,7 @@ export const registerUserRouter = async (server: FastifyZodProvider) => {
         })
       }
     },
-    preHandler: verifyAuth([AuthMode.JWT], { requireOrg: false }),
+    preHandler: verifyAuth([AuthMode.JWT]),
     handler: async (req) => {
       const user = await server.services.user.updateUserEmail({
         userId: req.permission.id,

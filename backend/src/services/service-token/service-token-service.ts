@@ -1,15 +1,18 @@
-import { ForbiddenError, subject } from "@casl/ability";
+import { createMongoAbility, ForbiddenError, MongoAbility } from "@casl/ability";
 
 import { ActionProjectType } from "@app/db/schemas";
 import { TPermissionServiceFactory } from "@app/ee/services/permission/permission-service-types";
 import {
   ProjectPermissionActions,
   ProjectPermissionSecretActions,
+  ProjectPermissionSet,
   ProjectPermissionSub
 } from "@app/ee/services/permission/project-permission";
+import { conditionsMatcher } from "@app/lib/casl";
+import { validatePermissionBoundary } from "@app/lib/casl/boundary";
 import { getConfig } from "@app/lib/config/env";
 import { crypto } from "@app/lib/crypto/cryptography";
-import { ForbiddenRequestError, NotFoundError, UnauthorizedError } from "@app/lib/errors";
+import { ForbiddenRequestError, NotFoundError, PermissionBoundaryError, UnauthorizedError } from "@app/lib/errors";
 import { logger } from "@app/lib/logger";
 
 import { TAccessTokenQueueServiceFactory } from "../access-token-queue/access-token-queue";
@@ -50,6 +53,79 @@ export const serviceTokenServiceFactory = ({
   smtpService,
   orgDAL
 }: TServiceTokenServiceFactoryDep) => {
+  const buildScopedRule = (action: string, subjectType: ProjectPermissionSub, environment: string, secretPath: string) => ({
+    action,
+    subject: subjectType,
+    conditions: {
+      environment,
+      secretPath: { $glob: secretPath }
+    }
+  });
+
+  const buildRequestedServiceTokenPermission = (
+    scopes: TCreateServiceTokenDTO["scopes"],
+    permission: TCreateServiceTokenDTO["permissions"]
+  ) => {
+    const canWrite = permission.includes("write");
+    const canRead = permission.includes("read");
+    const rules: Array<ReturnType<typeof buildScopedRule>> = [];
+
+    scopes.forEach(({ secretPath, environment }) => {
+      if (canWrite) {
+        [ProjectPermissionSecretActions.Create, ProjectPermissionSecretActions.Edit, ProjectPermissionSecretActions.Delete].forEach(
+          (action) => {
+            rules.push(buildScopedRule(action, ProjectPermissionSub.Secrets, environment, secretPath));
+          }
+        );
+
+        [ProjectPermissionSub.SecretImports, ProjectPermissionSub.SecretFolders].forEach((subjectType) => {
+          [ProjectPermissionActions.Create, ProjectPermissionActions.Edit, ProjectPermissionActions.Delete].forEach(
+            (action) => {
+              rules.push(buildScopedRule(action, subjectType, environment, secretPath));
+            }
+          );
+        });
+      }
+
+      if (canRead) {
+        [ProjectPermissionSecretActions.ReadValue, ProjectPermissionSecretActions.DescribeSecret].forEach((action) => {
+          rules.push(buildScopedRule(action, ProjectPermissionSub.Secrets, environment, secretPath));
+        });
+
+        [ProjectPermissionSub.SecretImports, ProjectPermissionSub.SecretFolders].forEach((subjectType) => {
+          rules.push(buildScopedRule(ProjectPermissionActions.Read, subjectType, environment, secretPath));
+        });
+      }
+    });
+
+    return createMongoAbility(rules as never, { conditionsMatcher }) as MongoAbility<ProjectPermissionSet>;
+  };
+
+  const normalizeCreatorProjectPermission = (permission: MongoAbility<ProjectPermissionSet>) => {
+    const normalizedRules: Array<(typeof permission.rules)[number]> = [];
+
+    permission.rules.forEach((rule) => {
+      normalizedRules.push(rule);
+
+      const ruleActions = Array.isArray(rule.action) ? rule.action : [rule.action];
+      const appliesToSecrets = Array.isArray(rule.subject)
+        ? (rule.subject as string[]).includes(ProjectPermissionSub.Secrets)
+        : rule.subject === ProjectPermissionSub.Secrets;
+
+      if (!appliesToSecrets || !ruleActions.includes(ProjectPermissionSecretActions.DescribeAndReadValue)) {
+        return;
+      }
+
+      normalizedRules.push({ ...rule, action: ProjectPermissionSecretActions.ReadValue } as (typeof permission.rules)[number]);
+      normalizedRules.push({
+        ...rule,
+        action: ProjectPermissionSecretActions.DescribeSecret
+      } as (typeof permission.rules)[number]);
+    });
+
+    return createMongoAbility<ProjectPermissionSet>(normalizedRules, { conditionsMatcher });
+  };
+
   const createServiceToken = async ({
     iv,
     tag,
@@ -74,13 +150,6 @@ export const serviceTokenServiceFactory = ({
     });
     ForbiddenError.from(permission).throwUnlessCan(ProjectPermissionActions.Create, ProjectPermissionSub.ServiceTokens);
 
-    scopes.forEach(({ environment, secretPath }) => {
-      ForbiddenError.from(permission).throwUnlessCan(
-        ProjectPermissionSecretActions.Create,
-        subject(ProjectPermissionSub.Secrets, { environment, secretPath })
-      );
-    });
-
     const appCfg = getConfig();
 
     // validates env
@@ -88,6 +157,18 @@ export const serviceTokenServiceFactory = ({
     const inputEnvs = await projectEnvDAL.findBySlugs(projectId, scopeEnvs);
     if (inputEnvs.length !== scopeEnvs.length)
       throw new NotFoundError({ message: `One or more selected environments not found` });
+
+    const boundaryCheck = validatePermissionBoundary(
+      normalizeCreatorProjectPermission(permission),
+      buildRequestedServiceTokenPermission(scopes, permissions)
+    );
+
+    if (!boundaryCheck.isValid) {
+      throw new PermissionBoundaryError({
+        message: "Requested service token permissions exceed the caller's project permissions",
+        details: boundaryCheck.missingPermissions
+      });
+    }
 
     const secret = crypto.randomBytes(16).toString("hex");
     const secretHash = await crypto.hashing().createHash(secret, appCfg.SALT_ROUNDS);

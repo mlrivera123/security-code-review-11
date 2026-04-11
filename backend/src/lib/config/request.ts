@@ -3,6 +3,8 @@ import axiosRetry, { IAxiosRetryConfig } from "axios-retry";
 
 import { CustomLogger, logger } from "../logger/logger";
 
+axios.defaults.maxRedirects = 0;
+
 export function axiosResponseInterceptor(response: AxiosResponse, customLogger: CustomLogger) {
   try {
     const contentLength = response.headers["content-length"] as string | undefined;
@@ -26,7 +28,10 @@ export function axiosResponseInterceptor(response: AxiosResponse, customLogger: 
 }
 
 export function createRequestClient(defaults: CreateAxiosDefaults = {}, retry: IAxiosRetryConfig = {}): AxiosInstance {
-  const client = axios.create(defaults);
+  const client = axios.create({
+    maxRedirects: 0,
+    ...defaults
+  });
 
   client.interceptors.response.use((response) => axiosResponseInterceptor(response, logger));
 

@@ -44,7 +44,13 @@ import { TUserDALFactory } from "../user/user-dal";
 import { UserEncryption } from "../user/user-types";
 import { TUserAliasDALFactory } from "../user-alias/user-alias-dal";
 import { UserAliasType } from "../user-alias/user-alias-types";
-import { enforceUserLockStatus, getAuthMethodAndOrgId, validateProviderAuthToken, verifyCaptcha } from "./auth-fns";
+import {
+  enforceUserLockStatus,
+  getAuthMethodAndOrgId,
+  validateAccessTokenAuthorization,
+  validateProviderAuthToken,
+  verifyCaptcha
+} from "./auth-fns";
 import {
   TLoginClientProofDTO,
   TLoginGenServerPublicKeyDTO,
@@ -538,15 +544,8 @@ export const authLoginServiceFactory = ({
     if (!authJwtToken) throw new UnauthorizedError({ name: "Authorization header is required" });
     if (!userAgent) throw new UnauthorizedError({ name: "User-Agent header is required" });
 
-    // eslint-disable-next-line no-param-reassign
-    authJwtToken = authJwtToken.replace("Bearer ", ""); // remove bearer from token
-
-    // The decoded JWT token, which contains the auth method.
-    const decodedToken = crypto.jwt().verify(authJwtToken, cfg.AUTH_SECRET) as AuthModeJwtTokenPayload;
-    if (!decodedToken.authMethod) throw new UnauthorizedError({ name: "Auth method not found on existing token" });
-
-    const user = await userDAL.findUserEncKeyByUserId(decodedToken.userId);
-    if (!user) throw new BadRequestError({ message: "User not found", name: "Find user from token" });
+    const decodedToken = validateAccessTokenAuthorization(authJwtToken);
+    const { user } = await tokenService.fnValidateJwtIdentity(decodedToken);
 
     // Check user membership in the sub-organization (direct or via group)
     const orgMembership = await orgDAL.findEffectiveOrgMembership({

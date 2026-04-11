@@ -325,6 +325,7 @@ export const integrationAuthServiceFactory = ({
           url,
           updateDoc.metadata as Record<string, string>
         );
+        updateDoc.url = tokenDetails.url ?? updateDoc.url;
         const refreshEncToken = secretManagerEncryptor({
           plainText: Buffer.from(tokenDetails.refreshToken)
         }).cipherTextBlob;
@@ -366,6 +367,7 @@ export const integrationAuthServiceFactory = ({
           url,
           updateDoc.metadata as Record<string, string>
         );
+        updateDoc.url = tokenDetails.url ?? updateDoc.url;
         const refreshEncToken = crypto.encryption().symmetric().encrypt({
           plaintext: tokenDetails.refreshToken,
           key: botKey,
@@ -483,6 +485,7 @@ export const integrationAuthServiceFactory = ({
           url,
           updateDoc.metadata as Record<string, string>
         );
+        updateDoc.url = tokenDetails.url ?? updateDoc.url;
         const refreshEncToken = secretManagerEncryptor({
           plainText: Buffer.from(tokenDetails.refreshToken)
         }).cipherTextBlob;
@@ -528,6 +531,7 @@ export const integrationAuthServiceFactory = ({
           url,
           updateDoc.metadata as Record<string, string>
         );
+        updateDoc.url = tokenDetails.url ?? updateDoc.url;
         const refreshEncToken = crypto.encryption().symmetric().encrypt({
           plaintext: tokenDetails.refreshToken,
           key: botKey,
